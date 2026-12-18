@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from pipelines import display_description, source_description
+from streams import StreamStore, clean_name
 
 TOKEN = os.environ["PLAYER_TOKEN"]
 PORT = int(os.environ.get("PLAYER_PORT", "8092"))
@@ -41,14 +42,20 @@ RETRY_SECONDS = 5
 
 IMAGES = DATA / "images"
 STATE_FILE = DATA / "state.json"
+streams = StreamStore(DATA / "streams.json")
 STATIC = Path(__file__).with_name("static")
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+PRESET_ID_RE = re.compile(r"[0-9a-f]{8}")
 IMAGE_EXT = {".jpg", ".jpeg", ".png"}
 STREAM_SCHEMES = {"rtsp", "rtspt", "rtsps", "http", "https", "udp", "srt", "rtmp"}
 # Gst.parse_launch reads the same syntax as gst-launch, so a URI carrying whitespace,
 # quotes or "!" could add elements; only plain URI characters pass.
 URI_RE = re.compile(r"^[A-Za-z0-9._~:/?#\[\]@$&()*+,;=%-]+$")
+
+
+class BodyTooLarge(ValueError):
+    pass
 
 
 def validate(source):
@@ -66,6 +73,15 @@ def validate(source):
             raise ValueError("unknown image")
         return {"kind": "image", "name": name}
     raise ValueError("kind must be stream, image or off")
+
+
+def clean_preset(body):
+    if not isinstance(body, dict):
+        raise ValueError("body must be a JSON object")
+    uri = body.get("uri")
+    if not isinstance(uri, str):
+        raise ValueError("uri must be a string")
+    return clean_name(body.get("name")), validate({"kind": "stream", "uri": uri})["uri"]
 
 
 def save_source(source):
@@ -147,6 +163,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(HTTPStatus.BAD_REQUEST, str(exc))
             player.set(source)
             return self._json(player.status())
+        if path == "/api/streams" or path.startswith("/api/streams/"):
+            try:
+                return self._streams(method, path)
+            except OSError:
+                return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "saved streams could not be read or written")
         if method == "GET" and path == "/api/images":
             names = sorted(p.name for p in IMAGES.iterdir() if p.is_file())
             return self._json({"images": names})
@@ -157,8 +178,10 @@ class Handler(BaseHTTPRequestHandler):
             if method == "PUT":
                 try:
                     data = self._body(MAX_UPLOAD)
-                except ValueError as exc:
+                except BodyTooLarge as exc:
                     return self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
+                except ValueError as exc:
+                    return self._error(HTTPStatus.BAD_REQUEST, str(exc))
                 tmp = IMAGES / f".{name}.part"
                 tmp.write_bytes(data)
                 tmp.replace(IMAGES / name)
@@ -170,11 +193,41 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(HTTPStatus.NO_CONTENT)
         return self._error(HTTPStatus.NOT_FOUND, "not found")
 
+    def _streams(self, method, path):
+        if path == "/api/streams" and method == "GET":
+            return self._json({"streams": streams.list()})
+        if path == "/api/streams" and method == "POST":
+            try:
+                preset = streams.create(*clean_preset(json.loads(self._body(64 * 1024))))
+            except ValueError as exc:
+                return self._error(HTTPStatus.BAD_REQUEST, str(exc))
+            return self._json(preset, HTTPStatus.CREATED)
+        preset_id = path.removeprefix("/api/streams/")
+        if method in ("PUT", "DELETE") and PRESET_ID_RE.fullmatch(preset_id):
+            try:
+                if method == "DELETE":
+                    streams.delete(preset_id)
+                    return self._send(HTTPStatus.NO_CONTENT)
+                return self._json(streams.update(preset_id, *clean_preset(json.loads(self._body(64 * 1024)))))
+            except ValueError as exc:
+                return self._error(HTTPStatus.BAD_REQUEST, str(exc))
+            except KeyError:
+                return self._error(HTTPStatus.NOT_FOUND, "unknown stream")
+        return self._error(HTTPStatus.NOT_FOUND, "not found")
+
     def _body(self, limit):
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            raise ValueError("Content-Length must be a number") from None
+        if length < 0:
+            raise ValueError("Content-Length must not be negative")
         if length > limit:
-            raise ValueError(f"body over {limit} bytes")
-        return self.rfile.read(length)
+            raise BodyTooLarge(f"body over {limit} bytes")
+        data = self.rfile.read(length)
+        if len(data) != length:
+            raise ValueError("body shorter than Content-Length")
+        return data
 
     def do_GET(self):
         self._route("GET")

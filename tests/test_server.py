@@ -1,7 +1,12 @@
+import http.client
+import json
 import os
+import socket
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -11,6 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "player"))
 
 import pipelines  # noqa: E402
 import server  # noqa: E402
+import streams as streams_module  # noqa: E402
+from streams import StreamStore  # noqa: E402
 
 
 class ValidateTest(unittest.TestCase):
@@ -115,6 +122,135 @@ class PreviewTest(unittest.TestCase):
             server.clear_preview()
             (server.PREVIEW / "000000.jpg").write_bytes(b"fresh\xff\xd9")
             self.assertEqual(server.latest_preview(), b"fresh\xff\xd9")
+
+
+class StreamsApiTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.file = Path(tmp.name) / "streams.json"
+        patcher = mock.patch.object(server, "streams", StreamStore(self.file))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=self.httpd.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
+
+    def call(self, method, path, body=None, token=server.TOKEN):
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_port)
+        data = body if isinstance(body, bytes) else json.dumps(body).encode() if body is not None else None
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        conn.request(method, path, data, headers)
+        res = conn.getresponse()
+        raw = res.read()
+        conn.close()
+        return res.status, json.loads(raw) if raw else None
+
+    def raw_post(self, content_length, body):
+        with socket.create_connection(("127.0.0.1", self.httpd.server_port), timeout=5) as sock:
+            head = f"POST /api/streams HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {server.TOKEN}\r\nContent-Length: {content_length}\r\n\r\n"
+            sock.sendall(head.encode() + body)
+            sock.shutdown(socket.SHUT_WR)
+            reply = b""
+            while chunk := sock.recv(4096):
+                reply += chunk
+        return int(reply.split(b" ", 2)[1])
+
+    def create(self, name="Cam", uri="rtsp://h/a"):
+        status, preset = self.call("POST", "/api/streams", {"name": name, "uri": uri})
+        self.assertEqual(status, 201)
+        return preset
+
+    def test_created_preset_is_listed_with_a_generated_id(self):
+        preset = self.create(" Lobby cam ", "rtsp://h/lobby")
+        self.assertEqual((preset["name"], preset["uri"]), ("Lobby cam", "rtsp://h/lobby"))
+        self.assertTrue(preset["id"])
+        self.assertEqual(self.call("GET", "/api/streams"), (200, {"streams": [preset]}))
+
+    def test_edit_replaces_name_and_uri(self):
+        preset = self.create()
+        status, body = self.call("PUT", f"/api/streams/{preset['id']}", {"name": "Door", "uri": "srt://h:9000"})
+        self.assertEqual((status, body), (200, {"id": preset["id"], "name": "Door", "uri": "srt://h:9000"}))
+        self.assertEqual(self.call("GET", "/api/streams")[1]["streams"], [body])
+
+    def test_delete_removes_the_preset(self):
+        preset = self.create()
+        self.assertEqual(self.call("DELETE", f"/api/streams/{preset['id']}")[0], 204)
+        self.assertEqual(self.call("GET", "/api/streams"), (200, {"streams": []}))
+
+    def test_unknown_id_is_404_for_edit_and_delete(self):
+        self.assertEqual(self.call("PUT", "/api/streams/nope", {"name": "a", "uri": "rtsp://h/a"})[0], 404)
+        self.assertEqual(self.call("DELETE", "/api/streams/nope")[0], 404)
+        for path in ["/api/streams/", "/api/streams/..%2Fx", "/api/streams/ABCDEF12"]:
+            self.assertEqual(self.call("DELETE", path)[0], 404, path)
+
+    def test_uri_that_would_add_pipeline_elements_is_400(self):
+        for uri in ["rtsp://h/a ! fakesink", "rtsp://h/a\"b", "file:///etc/passwd", 5, None]:
+            status, body = self.call("POST", "/api/streams", {"name": "x", "uri": uri})
+            self.assertEqual(status, 400, uri)
+            self.assertIn("error", body)
+        self.assertEqual(self.call("GET", "/api/streams")[1], {"streams": []})
+
+    def test_bad_names_are_400(self):
+        for name in ["", "   ", "x" * 61, "a\nb", "a\x00b", 7, None]:
+            self.assertEqual(self.call("POST", "/api/streams", {"name": name, "uri": "rtsp://h/a"})[0], 400, name)
+
+    def test_duplicate_name_is_400_ignoring_case_but_a_preset_may_keep_its_own(self):
+        preset = self.create("Cam")
+        self.assertEqual(self.call("POST", "/api/streams", {"name": "CAM", "uri": "rtsp://h/b"})[0], 400)
+        self.assertEqual(self.call("PUT", f"/api/streams/{preset['id']}", {"name": "CAM", "uri": "rtsp://h/b"})[0], 200)
+
+    def test_body_that_is_not_a_json_object_is_400(self):
+        for body in [b"[]", b'"x"', b"null", b"{", b""]:
+            self.assertEqual(self.call("POST", "/api/streams", body)[0], 400, body)
+
+    def test_negative_content_length_is_400_and_stores_nothing(self):
+        self.assertEqual(self.raw_post(-1, b'{"name": "a", "uri": "rtsp://h/a"}'), 400)
+        self.assertEqual(self.call("GET", "/api/streams")[1], {"streams": []})
+
+    def test_body_shorter_than_content_length_is_400_and_stores_nothing(self):
+        self.assertEqual(self.raw_post(500, b'{"name": "a", "uri": "rtsp://h/a"}'), 400)
+        self.assertEqual(self.call("GET", "/api/streams")[1], {"streams": []})
+
+    def test_more_than_the_cap_is_400(self):
+        with mock.patch.object(streams_module, "MAX_PRESETS", 2):
+            self.create("a")
+            self.create("b")
+            self.assertEqual(self.call("POST", "/api/streams", {"name": "c", "uri": "rtsp://h/c"})[0], 400)
+
+    def test_missing_or_wrong_token_is_401(self):
+        self.assertEqual(self.call("GET", "/api/streams", token=None)[0], 401)
+        self.assertEqual(self.call("POST", "/api/streams", {"name": "a", "uri": "rtsp://h/a"}, token="wrong")[0], 401)
+        self.assertEqual(self.call("DELETE", "/api/streams/x", token="wrong")[0], 401)
+        self.assertEqual(self.call("PUT", "/api/streams/x", {"name": "a", "uri": "rtsp://h/a"}, token=None)[0], 401)
+        for path in ["/api/streams/", "/api/streams/..%2Fx"]:
+            self.assertEqual(self.call("DELETE", path, token=None)[0], 401, path)
+
+    def test_unparsable_file_is_moved_aside_not_wiped_by_the_next_write(self):
+        self.file.write_text("{not json")
+        self.assertEqual(self.call("GET", "/api/streams"), (200, {"streams": []}))
+        self.create()
+        self.assertEqual(self.file.with_name("streams.json.bad").read_text(), "{not json")
+
+    def test_entries_without_string_fields_are_dropped(self):
+        good = {"id": "0123abcd", "name": "a", "uri": "rtsp://h/a"}
+        self.file.write_text(json.dumps([good, {"id": 1, "name": "b", "uri": "x"}, "x", {"id": "ffffffff"}]))
+        self.assertEqual(self.call("GET", "/api/streams")[1], {"streams": [good]})
+
+    def test_unwritable_store_is_500(self):
+        server.streams.path = self.file.parent / "missing" / "streams.json"
+        status, body = self.call("POST", "/api/streams", {"name": "a", "uri": "rtsp://h/a"})
+        self.assertEqual(status, 500)
+        self.assertIn("error", body)
+
+    def test_saved_file_is_private(self):
+        self.create()
+        self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
+
+    def test_presets_survive_a_reload_of_the_store(self):
+        preset = self.create()
+        self.assertEqual(StreamStore(self.file).list(), [preset])
 
 
 if __name__ == "__main__":

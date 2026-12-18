@@ -4,6 +4,7 @@ Shows a stream or an image on the physical HDMI/DP output of an x86 Proxmox VE s
 
 - Streams (rtsp, rtspt for RTSP over TCP, rtsps, http(s), udp, srt, rtmp) are decoded by `uridecodebin`, which picks a hardware decoder when one works (VA-API `va*dec` on Intel and AMD, NVDEC `nv*dec` on NVIDIA) and the libav software decoder otherwise, then converted and scaled to the output resolution (1920x1080 by default).
 - Images (JPEG, PNG) are uploaded through the page and letterboxed to the output resolution.
+- Saved streams: the page keeps a list of named stream addresses (up to 100, unique names) that can be added, edited, deleted and played with one click. The list is shared by every browser and kept in `./data/streams.json`; it is served by `GET/POST /api/streams` and `PUT/DELETE /api/streams/<id>`.
 - Output goes to the display through DRM/KMS (`kmssink`); "Blank the screen" shows black. The player opens the display once and keeps it open; a source switch only replaces the pipeline feeding it (through `intervideosink`/`intervideosrc`).
 - The preview is the same frames, scaled to 640 pixels wide at 2 fps.
 - The page asks once for the token in `player.env` and keeps it in the browser's local storage.

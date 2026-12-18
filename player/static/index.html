@@ -18,6 +18,10 @@
   ul { list-style: none; padding: 0; margin: 0; }
   li { display: flex; gap: 8px; align-items: center; padding: 4px 0; border-top: 1px solid var(--line); }
   li span { flex: 1; overflow-wrap: anywhere; }
+  li .grow { flex: 1; overflow-wrap: anywhere; }
+  li .grow .muted { display: block; }
+  li.playing { background: #2f6fdf22; border-radius: 4px; padding-left: 6px; }
+  #stream-name { flex: 0 1 200px; min-width: 140px; }
   .muted { opacity: .7; font-size: 13px; }
   pre { font-size: 12px; white-space: pre-wrap; max-height: 160px; overflow: auto; margin: 6px 0 0; }
   .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; background: #c33; }
@@ -50,8 +54,20 @@
     <form class="row" id="stream-form">
       <input type="text" id="uri" placeholder="rtsp://127.0.0.1:8554/…" required>
       <button class="primary">Show stream</button>
+      <button type="button" id="save-uri">Save…</button>
     </form>
     <p class="muted">rtsp, rtspt (RTSP over TCP), rtsps, http(s), udp, srt or rtmp. Example: the media-server test pattern at rtsp://127.0.0.1:8554/df8315e1-4d5a-4ee8-a90a-3192ff99d0bf</p>
+  </section>
+
+  <section>
+    <h2>Saved streams</h2>
+    <ul id="streams"></ul>
+    <form class="row" id="preset-form">
+      <input type="text" id="stream-name" placeholder="Name" maxlength="60" required>
+      <input type="text" id="stream-uri" placeholder="rtsp://…" required>
+      <button class="primary" id="preset-save">Save</button>
+      <button type="button" id="preset-cancel" hidden>Cancel</button>
+    </form>
   </section>
 
   <section>
@@ -74,6 +90,8 @@ const KEY = "proxmox-hdmi-player-token";
 const $ = (id) => document.getElementById(id);
 let token = localStorage.getItem(KEY);
 let previewUrl = null;
+let playingUri = null;
+let editingId = null;
 
 async function api(path, opts = {}) {
   const res = await fetch(path, { ...opts, headers: { ...(opts.headers || {}), Authorization: `Bearer ${token}` } });
@@ -100,6 +118,7 @@ async function start() {
   $("app").hidden = false;
   refresh();
   loadImages();
+  loadStreams();
 }
 
 function describe(src) {
@@ -115,6 +134,8 @@ async function refresh() {
     $("now").textContent = `${describe(st.source)} · ${st.running ? "playing" : "not running"}` +
       (st.restarts ? ` · restarted ${st.restarts}×` : "");
     $("log").textContent = st.log.join("\n") || "(none)";
+    playingUri = st.source.kind === "stream" ? st.source.uri : null;
+    markPlaying();
   } catch (e) { if (e.message === "unauthorized") return; }
 }
 
@@ -162,6 +183,86 @@ async function loadImages() {
   }
 }
 
+function markPlaying() {
+  for (const li of $("streams").children) li.classList.toggle("playing", li.dataset.uri === playingUri);
+}
+
+function resetPresetForm() {
+  editingId = null;
+  $("preset-form").reset();
+  $("preset-cancel").hidden = true;
+}
+
+async function savePreset(name, uri, id = null) {
+  try {
+    await api(id ? `/api/streams/${encodeURIComponent(id)}` : "/api/streams", {
+      method: id ? "PUT" : "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, uri }),
+    });
+    loadStreams();
+    return true;
+  } catch (e) {
+    if (e.message !== "unauthorized") alert(e.message);
+    if (id) loadStreams();
+    return false;
+  }
+}
+
+async function loadStreams() {
+  try {
+    const { streams } = await (await api("/api/streams")).json();
+    if (editingId && !streams.some((p) => p.id === editingId)) resetPresetForm();
+    const ul = $("streams");
+    ul.replaceChildren();
+    if (!streams.length) {
+      const li = document.createElement("li");
+      li.className = "muted";
+      li.textContent = "No saved streams yet.";
+      ul.append(li);
+      return;
+    }
+    for (const preset of streams) {
+      const li = document.createElement("li");
+      li.dataset.uri = preset.uri;
+      const label = document.createElement("div");
+      label.className = "grow";
+      const name = document.createElement("span");
+      name.textContent = preset.name;
+      const uri = document.createElement("span");
+      uri.className = "muted";
+      uri.textContent = preset.uri;
+      label.append(name, uri);
+      const play = document.createElement("button");
+      play.textContent = "Play";
+      play.className = "primary";
+      play.onclick = () => setSource({ kind: "stream", uri: preset.uri });
+      const edit = document.createElement("button");
+      edit.textContent = "Edit";
+      edit.onclick = () => {
+        editingId = preset.id;
+        $("stream-name").value = preset.name;
+        $("stream-uri").value = preset.uri;
+        $("preset-cancel").hidden = false;
+        $("stream-name").focus();
+      };
+      const del = document.createElement("button");
+      del.textContent = "Delete";
+      del.onclick = async () => {
+        if (!confirm(`Delete ${preset.name}?`)) return;
+        try {
+          await api(`/api/streams/${encodeURIComponent(preset.id)}`, { method: "DELETE" });
+          if (editingId === preset.id) resetPresetForm();
+          loadStreams();
+        } catch (e) { if (e.message !== "unauthorized") alert(e.message); }
+      };
+      li.append(label, play, edit, del);
+      ul.append(li);
+    }
+    markPlaying();
+  } catch (e) { if (e.message !== "unauthorized") alert(e.message); }
+}
+
 $("login-form").onsubmit = (ev) => {
   ev.preventDefault();
   token = $("token").value.trim();
@@ -169,6 +270,17 @@ $("login-form").onsubmit = (ev) => {
   start();
 };
 $("stream-form").onsubmit = (ev) => { ev.preventDefault(); setSource({ kind: "stream", uri: $("uri").value.trim() }); };
+$("save-uri").onclick = () => {
+  const uri = $("uri").value.trim();
+  if (!uri) return $("uri").focus();
+  const name = prompt("Name for this stream:");
+  if (name !== null) savePreset(name, uri);
+};
+$("preset-form").onsubmit = async (ev) => {
+  ev.preventDefault();
+  if (await savePreset($("stream-name").value, $("stream-uri").value.trim(), editingId)) resetPresetForm();
+};
+$("preset-cancel").onclick = resetPresetForm;
 $("off").onclick = () => setSource({ kind: "off" });
 $("logout").onclick = () => askToken("Token forgotten. Enter it again to continue.");
 $("upload").onclick = async () => {

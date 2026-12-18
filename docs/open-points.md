@@ -13,11 +13,10 @@ Known issues and follow-ups, most important first within each group. Remove an e
 
 ## Security
 
-- **Upload size limit can be bypassed.** `Content-Length: -1` passes the size check and `rfile.read(-1)` reads until the client disconnects, so anyone with the token can fill memory; a cut-off upload is also saved as if complete (`player/server.py`, `_body` and the PUT route). Reject a missing, negative or non-numeric length with 400/411, and require `len(data) == length`.
 - **Token sent unencrypted on every interface.** The server listens on `0.0.0.0:8092` over plain HTTP with host networking, and the page sends the bearer token about 3 times a second. Make the bind address configurable, put TLS or a reverse proxy in front, or at least state this in the README.
 - **Container runs as root.** Add a non-root user in the `video` and `render` groups and give it ownership of `./data`.
 - **Uploads are checked by extension only.** Any bytes are stored and later handed to `decodebin`. Check the PNG/JPEG signature before saving.
-- **Security paths have no tests.** Nothing covers the token check (missing, wrong, right), the upload name check or the request-length handling.
+- **Upload name check has no test.** The token check and request-length handling are covered by the saved-streams tests, but nothing exercises the image upload route.
 
 ## Robustness
 
