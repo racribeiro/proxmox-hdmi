@@ -1,0 +1,11 @@
+# Optional, untested: adds the nvidia runtime on top of compose.yaml for NVDEC decoding and
+# kmssink on nvidia-drm. Selected by PLAYER_GPU=nvidia in player.env or `make start GPU=nvidia`.
+services:
+  hdmi-player:
+    runtime: nvidia
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: video,compute,utility
+      PLAYER_KMS_DRIVER: ${PLAYER_KMS_DRIVER:-nvidia-drm}
+      # nvidia-drm never delivers page-flip events, so kmssink would wait out a timeout per flip.
+      PLAYER_KMS_SKIP_VSYNC: ${PLAYER_KMS_SKIP_VSYNC:-1}

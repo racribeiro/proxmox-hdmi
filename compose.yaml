@@ -1,0 +1,17 @@
+services:
+  hdmi-player:
+    image: proxmox-hdmi-player:${TAG:-latest}
+    build: .
+    container_name: proxmox-hdmi-player
+    restart: unless-stopped
+    network_mode: host
+    group_add: ["${VIDEO_GID:-44}", "${RENDER_GID:-992}"]
+    devices:
+      - /dev/dri:/dev/dri
+    environment:
+      PLAYER_PORT: "8092"
+    env_file: player.env
+    volumes:
+      - ./data:/data
+    tmpfs:
+      - /run/preview

@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Proxmox HDMI player</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --accent: #2f6fdf; }
+  body { font: 15px/1.45 system-ui, sans-serif; margin: 0 auto; max-width: 960px; padding: 20px; }
+  h1 { font-size: 20px; margin: 0 0 16px; }
+  section { border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; margin-bottom: 16px; }
+  h2 { font-size: 15px; margin: 0 0 10px; }
+  .preview { background: #000; aspect-ratio: 16 / 9; width: 100%; display: block; border-radius: 4px; object-fit: contain; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 6px 0; }
+  input[type=text], input[type=password] { flex: 1; min-width: 260px; padding: 6px 8px; font: inherit; }
+  button { padding: 6px 12px; font: inherit; cursor: pointer; }
+  button.primary { background: var(--accent); color: #fff; border: 1px solid var(--accent); border-radius: 4px; }
+  ul { list-style: none; padding: 0; margin: 0; }
+  li { display: flex; gap: 8px; align-items: center; padding: 4px 0; border-top: 1px solid var(--line); }
+  li span { flex: 1; overflow-wrap: anywhere; }
+  .muted { opacity: .7; font-size: 13px; }
+  pre { font-size: 12px; white-space: pre-wrap; max-height: 160px; overflow: auto; margin: 6px 0 0; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; background: #c33; }
+  .dot.on { background: #2a2; }
+  #login { max-width: 420px; margin: 80px auto; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<section id="login" hidden>
+  <h2>Access token</h2>
+  <p class="muted" id="login-msg">Enter the player's token. It is kept in this browser.</p>
+  <form class="row" id="login-form">
+    <input type="password" id="token" autocomplete="current-password" required>
+    <button class="primary">Enter</button>
+  </form>
+</section>
+
+<main id="app" hidden>
+  <h1>Proxmox HDMI player</h1>
+  <section>
+    <h2>On screen now</h2>
+    <img class="preview" id="preview" alt="Preview of the HDMI output">
+    <p class="row"><span><span class="dot" id="dot"></span><span id="now">…</span></span></p>
+    <details><summary class="muted">Pipeline messages</summary><pre id="log"></pre></details>
+  </section>
+
+  <section>
+    <h2>Stream</h2>
+    <form class="row" id="stream-form">
+      <input type="text" id="uri" placeholder="rtsp://127.0.0.1:8554/…" required>
+      <button class="primary">Show stream</button>
+    </form>
+    <p class="muted">rtsp, rtspt (RTSP over TCP), rtsps, http(s), udp, srt or rtmp. Example: the media-server test pattern at rtsp://127.0.0.1:8554/df8315e1-4d5a-4ee8-a90a-3192ff99d0bf</p>
+  </section>
+
+  <section>
+    <h2>Images</h2>
+    <div class="row">
+      <input type="file" id="file" accept=".jpg,.jpeg,.png">
+      <button id="upload">Upload</button>
+    </div>
+    <ul id="images"></ul>
+  </section>
+
+  <section class="row">
+    <button id="off">Blank the screen</button>
+    <button id="logout">Forget token</button>
+  </section>
+</main>
+
+<script>
+const KEY = "proxmox-hdmi-player-token";
+const $ = (id) => document.getElementById(id);
+let token = localStorage.getItem(KEY);
+let previewUrl = null;
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: { ...(opts.headers || {}), Authorization: `Bearer ${token}` } });
+  if (res.status === 401) { askToken("The token did not match. Enter it again."); throw new Error("unauthorized"); }
+  if (!res.ok) { const body = await res.json().catch(() => ({})); throw new Error(body.error || res.statusText); }
+  return res;
+}
+
+function askToken(message) {
+  localStorage.removeItem(KEY);
+  token = null;
+  $("app").hidden = true;
+  $("login").hidden = false;
+  $("login-msg").textContent = message;
+  $("token").value = "";
+  $("token").focus();
+}
+
+async function start() {
+  if (!token) return askToken("Enter the player's token. It is kept in this browser.");
+  const res = await fetch("/api/auth", { headers: { Authorization: `Bearer ${token}` } });
+  if (res.status !== 204) return askToken("The saved token did not match. Enter it again.");
+  $("login").hidden = true;
+  $("app").hidden = false;
+  refresh();
+  loadImages();
+}
+
+function describe(src) {
+  if (src.kind === "stream") return `Stream ${src.uri}`;
+  if (src.kind === "image") return `Image ${src.name}`;
+  return "Blank screen";
+}
+
+async function refresh() {
+  try {
+    const st = await (await api("/api/state")).json();
+    $("dot").classList.toggle("on", st.running);
+    $("now").textContent = `${describe(st.source)} · ${st.running ? "playing" : "not running"}` +
+      (st.restarts ? ` · restarted ${st.restarts}×` : "");
+    $("log").textContent = st.log.join("\n") || "(none)";
+  } catch (e) { if (e.message === "unauthorized") return; }
+}
+
+async function refreshPreview() {
+  if (!token || $("app").hidden) return;
+  try {
+    const res = await api("/api/preview.jpg");
+    if (res.status === 204) return;
+    const url = URL.createObjectURL(await res.blob());
+    $("preview").src = url;
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    previewUrl = url;
+  } catch (e) { /* next tick retries */ }
+}
+
+async function setSource(source) {
+  try {
+    await api("/api/source", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(source) });
+    refresh();
+  } catch (e) { if (e.message !== "unauthorized") alert(e.message); }
+}
+
+async function loadImages() {
+  const { images } = await (await api("/api/images")).json();
+  const ul = $("images");
+  ul.replaceChildren();
+  if (!images.length) { ul.innerHTML = '<li class="muted">No images yet.</li>'; return; }
+  for (const name of images) {
+    const li = document.createElement("li");
+    const label = document.createElement("span");
+    label.textContent = name;
+    const show = document.createElement("button");
+    show.textContent = "Show";
+    show.className = "primary";
+    show.onclick = () => setSource({ kind: "image", name });
+    const del = document.createElement("button");
+    del.textContent = "Delete";
+    del.onclick = async () => {
+      if (!confirm(`Delete ${name}?`)) return;
+      try { await api(`/api/images/${encodeURIComponent(name)}`, { method: "DELETE" }); loadImages(); }
+      catch (e) { if (e.message !== "unauthorized") alert(e.message); }
+    };
+    li.append(label, show, del);
+    ul.append(li);
+  }
+}
+
+$("login-form").onsubmit = (ev) => {
+  ev.preventDefault();
+  token = $("token").value.trim();
+  localStorage.setItem(KEY, token);
+  start();
+};
+$("stream-form").onsubmit = (ev) => { ev.preventDefault(); setSource({ kind: "stream", uri: $("uri").value.trim() }); };
+$("off").onclick = () => setSource({ kind: "off" });
+$("logout").onclick = () => askToken("Token forgotten. Enter it again to continue.");
+$("upload").onclick = async () => {
+  const file = $("file").files[0];
+  if (!file) return;
+  const name = file.name.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^[._-]+/, "");
+  try {
+    await api(`/api/images/${encodeURIComponent(name)}`, { method: "PUT", body: file });
+    $("file").value = "";
+    loadImages();
+  } catch (e) { if (e.message !== "unauthorized") alert(e.message); }
+};
+
+setInterval(refresh, 2000);
+setInterval(refreshPreview, 500);
+start();
+</script>
+</body>
+</html>
