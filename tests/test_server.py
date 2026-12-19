@@ -5,6 +5,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -36,6 +37,11 @@ class ValidateTest(unittest.TestCase):
             server.validate({"kind": "image", "name": "../state.json"})
         (server.IMAGES / "a.png").write_bytes(b"x")
         self.assertEqual(server.validate({"kind": "image", "name": "a.png"}), {"kind": "image", "name": "a.png"})
+
+    def test_rejects_json_that_is_not_an_object(self):
+        for source in [[], "x", None, 5]:
+            with self.assertRaises(ValueError):
+                server.validate(source)
 
 
 def kmssink(desc):
@@ -124,7 +130,7 @@ class PreviewTest(unittest.TestCase):
             self.assertEqual(server.latest_preview(), b"fresh\xff\xd9")
 
 
-class StreamsApiTest(unittest.TestCase):
+class ApiTestCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -147,6 +153,8 @@ class StreamsApiTest(unittest.TestCase):
         conn.close()
         return res.status, json.loads(raw) if raw else None
 
+
+class StreamsApiTest(ApiTestCase):
     def raw_post(self, content_length, body):
         with socket.create_connection(("127.0.0.1", self.httpd.server_port), timeout=5) as sock:
             head = f"POST /api/streams HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {server.TOKEN}\r\nContent-Length: {content_length}\r\n\r\n"
@@ -251,6 +259,91 @@ class StreamsApiTest(unittest.TestCase):
     def test_presets_survive_a_reload_of_the_store(self):
         preset = self.create()
         self.assertEqual(StreamStore(self.file).list(), [preset])
+
+
+class SourceApiTest(ApiTestCase):
+    def test_body_that_is_not_a_json_object_is_400(self):
+        for body in [b"[]", b'"x"', b"null"]:
+            self.assertEqual(self.call("POST", "/api/source", body)[0], 400, body)
+
+    def test_deeply_nested_json_is_400(self):
+        deep = b"[" * 60000
+        self.assertEqual(self.call("POST", "/api/source", deep)[0], 400)
+        self.assertEqual(self.call("POST", "/api/streams", deep)[0], 400)
+        self.assertEqual(self.call("PUT", "/api/streams/0123abcd", deep)[0], 400)
+
+    def test_state_that_cannot_be_saved_is_500(self):
+        with mock.patch.object(server, "player", mock.Mock(set=mock.Mock(side_effect=OSError)), create=True):
+            status, body = self.call("POST", "/api/source", {"kind": "off"})
+        self.assertEqual(status, 500)
+        self.assertIn("error", body)
+
+
+class SaveSourceTest(unittest.TestCase):
+    def test_state_file_is_private_and_written_in_one_piece(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            source = {"kind": "stream", "uri": "rtsp://user:secret@h/a"}
+            with mock.patch.object(server, "STATE_FILE", state):
+                server.save_source(source)
+            self.assertEqual(state.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(state.read_text()), source)
+            self.assertEqual(os.listdir(tmp), ["state.json"])
+
+
+class ImagesApiTest(ApiTestCase):
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.images = Path(tmp.name)
+        patcher = mock.patch.object(server, "IMAGES", self.images)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_list_leaves_out_temp_files_and_names_the_upload_route_would_refuse(self):
+        for name in ["a.png", ".b.png.part", ".hidden.jpg", "has space.png"]:
+            (self.images / name).write_bytes(b"x")
+        self.assertEqual(self.call("GET", "/api/images"), (200, {"images": ["a.png"]}))
+
+    def test_simultaneous_uploads_of_one_name_all_succeed(self):
+        payloads = [bytes([i]) * 512 * 1024 for i in range(16)]
+        statuses = []
+
+        def put(data):
+            try:
+                statuses.append(self.call("PUT", "/api/images/a.png", data)[0])
+            except OSError as exc:
+                statuses.append(exc)
+
+        threads = [threading.Thread(target=put, args=(data,)) for data in payloads]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(statuses, [201] * len(payloads))
+        self.assertIn((self.images / "a.png").read_bytes(), payloads)
+        self.assertEqual(os.listdir(self.images), ["a.png"])
+
+    def raw_put(self, chunks, gap, length=None):
+        with socket.create_connection(("127.0.0.1", self.httpd.server_port), timeout=5) as sock:
+            length = sum(len(c) for c in chunks) if length is None else length
+            head = f"PUT /api/images/a.png HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {server.TOKEN}\r\nContent-Length: {length}\r\n\r\n"
+            sock.sendall(head.encode())
+            for chunk in chunks:
+                time.sleep(gap)
+                sock.sendall(chunk)
+            return sock.recv(4096)
+
+    def test_a_silent_connection_is_cut_off_after_a_finite_timeout(self):
+        self.assertTrue(0 < (server.Handler.timeout or 0) <= 30)
+        with mock.patch.object(server.Handler, "timeout", 0.2):
+            self.assertEqual(self.raw_put([], 0, length=10), b"")
+
+    def test_upload_that_keeps_sending_outlives_the_timeout(self):
+        with mock.patch.object(server.Handler, "timeout", 0.4):
+            reply = self.raw_put([b"x" * 10] * 4, 0.15)
+        self.assertTrue(reply.startswith(b"HTTP/1.0 201"), reply)
 
 
 if __name__ == "__main__":

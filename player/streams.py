@@ -17,6 +17,21 @@ def clean_name(value):
     return name
 
 
+# URIs may carry credentials, so the file is private to the player's user.
+def write_private_json(path, data):
+    tmp = path.with_name(path.name + ".part")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as out:
+            json.dump(data, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 class StreamStore:
     def __init__(self, path):
         self.path = path
@@ -40,15 +55,8 @@ class StreamStore:
             if isinstance(p, dict) and all(isinstance(p.get(k), str) for k in ("id", "name", "uri"))
         ]
 
-    # URIs may carry credentials, so the file is private to the player's user.
     def _save(self, items):
-        tmp = self.path.with_name(self.path.name + ".part")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as out:
-            json.dump(items, out)
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(tmp, self.path)
+        write_private_json(self.path, items)
 
     @staticmethod
     def _check_unique(items, name, own_id=None):

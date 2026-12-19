@@ -2,13 +2,14 @@ import hmac
 import json
 import os
 import re
+import tempfile
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from pipelines import display_description, source_description
-from streams import StreamStore, clean_name
+from streams import StreamStore, clean_name, write_private_json
 
 TOKEN = os.environ["PLAYER_TOKEN"]
 PORT = int(os.environ.get("PLAYER_PORT", "8092"))
@@ -59,6 +60,8 @@ class BodyTooLarge(ValueError):
 
 
 def validate(source):
+    if not isinstance(source, dict):
+        raise ValueError("body must be a JSON object")
     kind = source.get("kind")
     if kind == "off":
         return {"kind": "off"}
@@ -85,7 +88,7 @@ def clean_preset(body):
 
 
 def save_source(source):
-    STATE_FILE.write_text(json.dumps(source))
+    write_private_json(STATE_FILE, source)
 
 
 def load_source():
@@ -116,6 +119,8 @@ def latest_preview():
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "proxmox-hdmi-player"
+    # Per socket read, so a slow client is cut off but an upload that keeps sending is not.
+    timeout = 10
 
     def log_message(self, fmt, *args):
         pass
@@ -139,6 +144,12 @@ class Handler(BaseHTTPRequestHandler):
     def _error(self, status, message):
         self._json({"error": message}, status)
 
+    def _json_body(self, limit):
+        try:
+            return json.loads(self._body(limit))
+        except RecursionError:
+            raise ValueError("JSON nested too deeply") from None
+
     def _route(self, method):
         path = urlparse(self.path).path
         if method == "GET" and path == "/":
@@ -158,10 +169,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(HTTPStatus.OK, frame, "image/jpeg")
         if method == "POST" and path == "/api/source":
             try:
-                source = validate(json.loads(self._body(64 * 1024)))
+                source = validate(self._json_body(64 * 1024))
             except ValueError as exc:
                 return self._error(HTTPStatus.BAD_REQUEST, str(exc))
-            player.set(source)
+            try:
+                player.set(source)
+            except OSError:
+                return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "source could not be saved")
             return self._json(player.status())
         if path == "/api/streams" or path.startswith("/api/streams/"):
             try:
@@ -169,7 +183,7 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "saved streams could not be read or written")
         if method == "GET" and path == "/api/images":
-            names = sorted(p.name for p in IMAGES.iterdir() if p.is_file())
+            names = sorted(p.name for p in IMAGES.iterdir() if NAME_RE.match(p.name) and p.is_file())
             return self._json({"images": names})
         if path.startswith("/api/images/"):
             name = unquote(path.removeprefix("/api/images/"))
@@ -182,9 +196,15 @@ class Handler(BaseHTTPRequestHandler):
                     return self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
                 except ValueError as exc:
                     return self._error(HTTPStatus.BAD_REQUEST, str(exc))
-                tmp = IMAGES / f".{name}.part"
-                tmp.write_bytes(data)
-                tmp.replace(IMAGES / name)
+                fd, tmp = tempfile.mkstemp(dir=IMAGES, prefix=".", suffix=".part")
+                try:
+                    with os.fdopen(fd, "wb") as out:
+                        out.write(data)
+                    os.chmod(tmp, 0o644)
+                    os.replace(tmp, IMAGES / name)
+                except BaseException:
+                    Path(tmp).unlink(missing_ok=True)
+                    raise
                 return self._json({"name": name}, HTTPStatus.CREATED)
             if method == "DELETE":
                 if player.status()["source"] == {"kind": "image", "name": name}:
@@ -198,7 +218,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"streams": streams.list()})
         if path == "/api/streams" and method == "POST":
             try:
-                preset = streams.create(*clean_preset(json.loads(self._body(64 * 1024))))
+                preset = streams.create(*clean_preset(self._json_body(64 * 1024)))
             except ValueError as exc:
                 return self._error(HTTPStatus.BAD_REQUEST, str(exc))
             return self._json(preset, HTTPStatus.CREATED)
@@ -208,7 +228,7 @@ class Handler(BaseHTTPRequestHandler):
                 if method == "DELETE":
                     streams.delete(preset_id)
                     return self._send(HTTPStatus.NO_CONTENT)
-                return self._json(streams.update(preset_id, *clean_preset(json.loads(self._body(64 * 1024)))))
+                return self._json(streams.update(preset_id, *clean_preset(self._json_body(64 * 1024))))
             except ValueError as exc:
                 return self._error(HTTPStatus.BAD_REQUEST, str(exc))
             except KeyError:

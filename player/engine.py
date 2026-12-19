@@ -1,3 +1,5 @@
+import logging
+import os
 import queue
 import threading
 import time
@@ -33,14 +35,14 @@ class Player:
         self.restarts = 0
         self.display_up = False
         self.source_up = False
-        threading.Thread(target=self._run, daemon=True).start()
+        threading.Thread(target=self._supervise, daemon=True).start()
 
     def set(self, source):
         with self.lock:
+            self.save(source)
             self.source = source
             self.generation += 1
             self.restarts = 0
-            self.save(source)
         self.events.put(None)
 
     def status(self):
@@ -59,16 +61,19 @@ class Player:
 
     def _watch(self, role, pipe):
         def on_message(bus, msg, _data):
-            if msg.type == Gst.MessageType.ERROR:
+            if msg.type == Gst.MessageType.STATE_CHANGED:
+                if role == "source" and msg.src is pipe and msg.parse_state_changed()[1] == Gst.State.PLAYING:
+                    self.events.put((role, pipe, True))
+            elif msg.type == Gst.MessageType.ERROR:
                 err, _ = msg.parse_error()
                 self._note(f"{role} error: {msg.src.get_name()}: {err.message}")
-                self.events.put((role, pipe))
+                self.events.put((role, pipe, False))
             elif msg.type == Gst.MessageType.WARNING:
                 warn, _ = msg.parse_warning()
                 self._note(f"{role} warning: {msg.src.get_name()}: {warn.message}")
             elif msg.type == Gst.MessageType.EOS:
                 self._note(f"{role}: end of stream")
-                self.events.put((role, pipe))
+                self.events.put((role, pipe, False))
             return Gst.BusSyncReply.DROP
 
         return on_message
@@ -92,6 +97,15 @@ class Player:
             pipe.set_state(Gst.State.NULL)
             pipe.get_bus().set_sync_handler(None, None)
 
+    # The worker owns every pipeline, so if it dies playback is gone while status() still reads
+    # running; exiting lets compose's restart policy bring the whole player back.
+    def _supervise(self):
+        try:
+            self._run()
+        except Exception:
+            logging.exception("player worker crashed")
+            os._exit(1)
+
     def _run(self):
         display = src = built = None
         display_retry = src_retry = 0.0
@@ -114,7 +128,7 @@ class Player:
                 built = want
                 src = self._start("source", self.describe(want[0]))
                 with self.lock:
-                    self.source_up = src is not None
+                    self.source_up = False
                     if src is not None:
                         self.started = time.time()
                     elif want[1] == self.generation:
@@ -129,9 +143,13 @@ class Player:
                 continue
             if event is None:
                 continue
-            role, pipe = event
+            role, pipe, up = event
             now = time.monotonic()
-            if role == "display" and pipe is display:
+            if up:
+                if pipe is src:
+                    with self.lock:
+                        self.source_up = True
+            elif role == "display" and pipe is display:
                 self._stop(display)
                 display = None
                 display_retry = now + self.retry_seconds

@@ -22,8 +22,6 @@ Known issues and follow-ups, most important first within each group. Remove an e
 
 - **A GStreamer crash takes down the whole server.** Pipelines run in-process, so a segfault in a decoder kills the service; compose's `restart: unless-stopped` brings it back in a few seconds.
 - **A stream that hangs on teardown blocks switches.** `_stop` calls `set_state(NULL)` on the single worker thread with no timeout (`player/engine.py`); later switches are saved but not applied until it returns. Move the source teardown to a helper thread if it shows up.
-- **JSON that is not an object drops the request.** A body like `[]` or `"x"` raises `AttributeError` in `validate`. Raise `ValueError` when the body is not a dict.
-- **Leftover `.part` files show up in the image list.** A crashed upload leaves `.<name>.part`, and the list includes every file. Filter the names through `NAME_RE`.
 
 ## Playback
 
@@ -31,3 +29,7 @@ Known issues and follow-ups, most important first within each group. Remove an e
 - **25 fps streams repeat about one frame in six.** The display pipeline runs at a fixed 30 fps. Matching the stream's rate needs a decision on how to handle different rates.
 - **Streams are stretched, not letterboxed, to the output size.** A stream whose aspect ratio differs from the monitor's is distorted; images are letterboxed.
 - **A resolution the monitor does not support is not detected.** `PLAYER_WIDTH`/`PLAYER_HEIGHT` are passed to the caps as given.
+
+## Deployment
+
+- **The player host needs git pull access to the repo.** `make update` runs `git pull --ff-only` and `make deploy` runs it over ssh, so both fail on a host with no credentials for the repository. Add a read-only deploy key on the host, or use agent forwarding (`ssh -A`).
