@@ -62,7 +62,7 @@ check-gpu: ## List /dev/dri and run vainfo on each render node in the running co
 	$(COMPOSE) exec $(SERVICE) sh -c 'ls -l /dev/dri; for d in /dev/dri/renderD*; do echo "== $$d"; vainfo --display drm --device $$d 2>&1 | head -20; done'
 
 check-audio: ## List the ALSA playback devices and HDMI jack state in the running container
-	$(COMPOSE) exec $(SERVICE) sh -c 'ls -l /dev/snd; aplay -l; for c in /dev/snd/controlC*; do n=$${c##*C}; echo "== card $$n"; amixer -c $$n contents | grep -A2 Jack; done'
+	$(COMPOSE) exec $(SERVICE) sh -c 'ls -l /dev/snd; aplay -l; for c in /dev/snd/controlC*; do n=$${c##*C}; echo "== card $$n"; amixer -c $$n contents | grep -A2 Jack; done; true'
 
 deploy: ## From a workstation: pull and start on the player host (HOST=proxmox-hdmi-player)
 	ssh $(HOST) 'cd $(DIR) && make update'
