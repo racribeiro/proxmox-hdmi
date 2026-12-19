@@ -6,6 +6,7 @@ Shows a stream or an image on the physical HDMI/DP output of an x86 Proxmox VE s
 - Loop: a stream can be marked "Loop" (`"loop": true` in `POST /api/source` and in saved streams); at end of stream, e.g. a recording served over http(s), the source seeks back to the start, or is rebuilt at once if it cannot seek, without waiting or counting a restart. A source that ends again within 1 s takes the normal retry path.
 - Images (JPEG, PNG) are uploaded through the page and letterboxed to the output resolution.
 - Saved streams: the page keeps a list of named stream addresses (up to 100, unique names) that can be added, edited, deleted and played with one click. The list is shared by every browser and kept in `./data/streams.json`; it is served by `GET/POST /api/streams` and `PUT/DELETE /api/streams/<id>`.
+- Audio: the sound of a stream plays on an ALSA device, normally the HDMI/DP audio of the same output, see [Audio](#audio). Video-only media works as well and still reaches its end (which the loop needs).
 - Output goes to the display through DRM/KMS (`kmssink`); "Blank the screen" shows black. The player opens the display once and keeps it open; a source switch only replaces the pipeline feeding it (through `intervideosink`/`intervideosrc`).
 - The preview is the same frames, scaled to 640 pixels wide at 2 fps.
 - The page asks once for the token in `player.env` and keeps it in the browser's local storage.
@@ -62,9 +63,27 @@ Settings go in `player.env` (see `player.env.example`; `make generate-token` kee
 - `PLAYER_KMS_DRIVER` and `PLAYER_KMS_BUS_ID`: optional, passed to `kmssink` only when set. With neither, the first KMS device is used. `PLAYER_KMS_DRIVER=i915` selects the Intel card whatever its `cardN` number; add `PLAYER_KMS_BUS_ID=pci:0000:00:02.0` to pin one GPU when the host has several.
 - `PLAYER_WIDTH` and `PLAYER_HEIGHT` (default 1920x1080).
 - `PLAYER_KMS_SKIP_VSYNC=1`: only for drivers that never deliver page-flip events (nvidia-drm); off on i915 and amdgpu.
+- `PLAYER_AUDIO`, `AUDIO_GID`, `PLAYER_AUDIO_DEVICE`, `PLAYER_AV_OFFSET_MS`: see [Audio](#audio).
 - `GST_PLUGIN_FEATURE_RANK`: forces a decoder, for example `vah264dec:NONE,vah265dec:NONE` for software decoding, or `avdec_h264:MAX` to prefer libav.
 
 Uploaded images and the last chosen source are kept in `./data`.
+
+## Audio
+
+Sound goes out through ALSA (`alsasink`) to one device, chosen on the page ("Audio output") or with `GET/PUT /api/audio`; the choice is kept in `./data/audio.json` and overrides `PLAYER_AUDIO_DEVICE`.
+
+- `auto` (the default) is the first HDMI/DP playback device, ones whose jack reports a connected display first. `none` mutes. Any playback PCM listed by `aplay -l` can be chosen, as `hw:CARD=<id>,DEV=<n>` (or `plughw:` for rate and format conversion). `auto` is resolved when the audio pipeline is built, not on hotplug: pick the device again or restart after plugging a monitor.
+- The audio pipeline is separate from the video: a missing or busy device shows as an error in the page and is retried every 5 seconds, and never interrupts the picture.
+- Sound is converted to 48 kHz stereo 16-bit. AC3/DTS passthrough and volume control are not supported. `PLAYER_AV_OFFSET_MS` (default 0) shifts the video later when positive and the audio later when negative.
+- `make start` adds `compose.audio.yaml` (`/dev/snd` and the group `AUDIO_GID`, default 29) when the host has `/dev/snd`; `PLAYER_AUDIO=0` in `player.env` leaves it out. `make check-audio` lists the devices and HDMI jack state seen in the container; an empty list means `/dev/snd` did not reach it.
+
+Proxmox side: the HDMI audio PCMs are on the same GPU (or on the motherboard codec) as the display. Find the card on the host with `aplay -l` and `ls -l /dev/snd/by-path/`, then pass its control node and the playback PCMs into the container, with the group the container's audio group has:
+
+```sh
+pct set <vmid> -dev2 /dev/snd/controlC0,gid=29 -dev3 /dev/snd/pcmC0D3p,gid=29 -dev4 /dev/snd/pcmC0D7p,gid=29
+```
+
+`AUDIO_GID` in `player.env` must match that `gid`. With older PVE, use `lxc.cgroup2.devices.allow: c 116:* rwm` and `lxc.mount.entry: /dev/snd dev/snd none bind,optional,create=dir` in `/etc/pve/lxc/<vmid>.conf` instead. HDMI audio only works while the card is not used by the host's own sound server (PipeWire/PulseAudio hold it open on a desktop, so a headless host is simplest).
 
 ## NVIDIA (optional, untested)
 

@@ -102,6 +102,11 @@ class ErrorDecisionTest(unittest.TestCase):
         self.assertEqual(looping.error_action(False, 0.3), "retry")
 
 
+def source_text(source, *args):
+    desc, branches = pipelines.source_description(source, server.IMAGES, *args)
+    return " ".join([desc, *(branches or {}).values()])
+
+
 def kmssink(desc):
     return desc.split("kmssink", 1)[1].split(" t. ", 1)[0]
 
@@ -129,7 +134,7 @@ SOURCES = [{"kind": "off"}, {"kind": "image", "name": "a.png"}, {"kind": "stream
 class PipelineTest(unittest.TestCase):
     def test_every_source_ends_in_the_shared_channel(self):
         for source in SOURCES:
-            desc = pipelines.source_description(source, server.IMAGES)
+            desc = source_text(source)
             self.assertIn("intervideosink channel=hdmi", desc)
             self.assertNotIn("kmssink", desc)
 
@@ -156,7 +161,7 @@ class PipelineTest(unittest.TestCase):
         self.assertIn("width=1280,height=720,framerate=30/1", display)
         self.assertIn("width=640,height=360", display)
         for source in SOURCES:
-            desc = pipelines.source_description(source, server.IMAGES, 1280, 720)
+            desc = source_text(source, 1280, 720)
             self.assertIn("width=1280,height=720", desc)
             self.assertNotIn("1920", desc)
 
@@ -165,9 +170,50 @@ class PipelineTest(unittest.TestCase):
 
     def test_no_nvidia_element_is_named(self):
         descs = [pipelines.display_description("/run/preview")]
-        descs += [pipelines.source_description(s, server.IMAGES) for s in SOURCES]
+        descs += [source_text(s) for s in SOURCES]
         for desc in descs:
             self.assertNotRegex(desc, r"nv(v4l2|vidconv|h26|jpeg)|cuda")
+
+
+STREAM = {"kind": "stream", "uri": "rtsp://h/a"}
+
+
+class AudioPipelineTest(unittest.TestCase):
+    def test_stream_links_its_branches_on_pad_added_not_in_the_description(self):
+        desc, branches = pipelines.source_description(STREAM, server.IMAGES)
+        self.assertEqual(desc, "uridecodebin name=d uri=rtsp://h/a")
+        self.assertEqual(set(branches), {"video", "audio", "discard"})
+        self.assertIn("interaudiosink channel=hdmi async=false", branches["audio"])
+        self.assertIn(pipelines.AUDIO_CAPS, branches["audio"])
+        self.assertIn("fakesink", branches["discard"])
+
+    def test_image_and_off_sources_have_no_branches(self):
+        for source in SOURCES[:2]:
+            self.assertIsNone(pipelines.source_description(source, server.IMAGES)[1])
+
+    def test_branch_for_takes_the_first_video_and_audio_pad_and_discards_the_rest(self):
+        self.assertEqual(pipelines.branch_for("video/x-raw", set()), "video")
+        self.assertEqual(pipelines.branch_for("audio/x-raw", {"video"}), "audio")
+        self.assertEqual(pipelines.branch_for("video/x-raw", {"video"}), "discard")
+        self.assertEqual(pipelines.branch_for("audio/x-raw", {"audio"}), "discard")
+        self.assertEqual(pipelines.branch_for("text/x-raw", set()), "discard")
+        self.assertEqual(pipelines.branch_for("video/x-h264", set()), "discard")
+
+    def test_output_pipeline_has_no_device_and_does_not_provide_the_clock(self):
+        desc = pipelines.audio_output_description()
+        self.assertTrue(desc.startswith("interaudiosrc channel=hdmi "))
+        self.assertIn("alsasink name=out provide-clock=false", desc)
+        self.assertNotIn("device", desc)
+
+    def test_av_offset_delays_the_video_when_positive_and_the_audio_when_negative(self):
+        _, ahead = pipelines.source_description(STREAM, server.IMAGES, av_offset_ms=120)
+        self.assertIn("intervideosink channel=hdmi ts-offset=120000000", ahead["video"])
+        self.assertNotIn("ts-offset", ahead["audio"])
+        _, behind = pipelines.source_description(STREAM, server.IMAGES, av_offset_ms=-80)
+        self.assertIn("async=false ts-offset=80000000", behind["audio"])
+        self.assertNotIn("ts-offset", behind["video"])
+        _, none = pipelines.source_description(STREAM, server.IMAGES)
+        self.assertNotIn("ts-offset", none["video"] + none["audio"])
 
 
 class PreviewTest(unittest.TestCase):
@@ -202,7 +248,7 @@ class ApiTestCase(unittest.TestCase):
         self.addCleanup(self.httpd.shutdown)
 
     def call(self, method, path, body=None, token=server.TOKEN):
-        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_port)
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=10)
         data = body if isinstance(body, bytes) else json.dumps(body).encode() if body is not None else None
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         conn.request(method, path, data, headers)
@@ -342,6 +388,57 @@ class StreamsApiTest(ApiTestCase):
         self.assertEqual(StreamStore(self.file).list(), [preset])
 
 
+DEVICE = {"id": "hw:CARD=PCH,DEV=3", "card": 0, "card_id": "PCH", "card_name": "HDA Intel PCH",
+          "device": 3, "name": "HDMI 0", "hdmi": True, "connected": True}
+
+
+class AudioSettingsTest(unittest.TestCase):
+    def test_saved_choice_overrides_the_env_default_and_survives_a_restart(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(server, "AUDIO_FILE", Path(tmp) / "audio.json"), \
+                mock.patch.object(server, "AUDIO_DEFAULT", "hw:CARD=PCH,DEV=3"):
+            self.assertEqual(server.load_audio(), "hw:CARD=PCH,DEV=3")
+            server.save_audio("none")
+            self.assertEqual(server.load_audio(), "none")
+
+    def test_corrupt_or_unsafe_file_falls_back_to_the_default(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(server, "AUDIO_FILE", Path(tmp) / "audio.json"):
+            for text in ["{not json", "[]", '{"device": 5}', '{"device": "file:\'/x\'"}', "{}"]:
+                server.AUDIO_FILE.write_text(text)
+                self.assertEqual(server.load_audio(), "auto", text)
+
+    def test_env_default_is_checked_at_startup(self):
+        with mock.patch.dict(os.environ, {"PLAYER_AUDIO_DEVICE": "file:'/x'"}):
+            with self.assertRaisesRegex(SystemExit, "PLAYER_AUDIO_DEVICE"):
+                server.env_audio_device("PLAYER_AUDIO_DEVICE")
+        with mock.patch.dict(os.environ, {"PLAYER_AUDIO_DEVICE": "hw:CARD=PCH,DEV=3"}):
+            self.assertEqual(server.env_audio_device("PLAYER_AUDIO_DEVICE"), "hw:CARD=PCH,DEV=3")
+        with mock.patch.dict(os.environ, {"PLAYER_AUDIO_DEVICE": ""}):
+            self.assertEqual(server.env_audio_device("PLAYER_AUDIO_DEVICE"), "auto")
+
+    def test_av_offset_must_be_an_integer(self):
+        with mock.patch.dict(os.environ, {"PLAYER_AV_OFFSET_MS": "abc"}):
+            with self.assertRaisesRegex(SystemExit, "PLAYER_AV_OFFSET_MS"):
+                server.env_int("PLAYER_AV_OFFSET_MS", 0)
+        with mock.patch.dict(os.environ, {"PLAYER_AV_OFFSET_MS": "-40"}):
+            self.assertEqual(server.env_int("PLAYER_AV_OFFSET_MS", 0), -40)
+
+    def test_av_offset_beyond_ten_seconds_is_refused(self):
+        for bad in ["10001", "-10001"]:
+            with mock.patch.dict(os.environ, {"PLAYER_AV_OFFSET_MS": bad}):
+                with self.assertRaisesRegex(SystemExit, "PLAYER_AV_OFFSET_MS must be between"):
+                    server.env_av_offset("PLAYER_AV_OFFSET_MS")
+        with mock.patch.dict(os.environ, {"PLAYER_AV_OFFSET_MS": "-10000"}):
+            self.assertEqual(server.env_av_offset("PLAYER_AV_OFFSET_MS"), -10000)
+
+    def test_auto_enumerates_but_an_explicit_device_does_not(self):
+        calls = []
+        with mock.patch.object(server, "list_devices", lambda: calls.append(1) or ([DEVICE], None)):
+            self.assertEqual(server.resolve_audio("auto"), "hw:CARD=PCH,DEV=3")
+            self.assertEqual(server.resolve_audio("hw:CARD=X,DEV=1"), "hw:CARD=X,DEV=1")
+            self.assertIsNone(server.resolve_audio("none"))
+        self.assertEqual(len(calls), 1)
+
+
 class SourceApiTest(ApiTestCase):
     def test_body_that_is_not_a_json_object_is_400(self):
         for body in [b"[]", b'"x"', b"null"]:
@@ -401,7 +498,8 @@ class ImagesApiTest(ApiTestCase):
         for thread in threads:
             thread.start()
         for thread in threads:
-            thread.join()
+            thread.join(30)
+            self.assertFalse(thread.is_alive(), "an upload thread was still running after 30s")
         self.assertEqual(statuses, [201] * len(payloads))
         self.assertIn((self.images / "a.png").read_bytes(), payloads)
         self.assertEqual(os.listdir(self.images), ["a.png"])

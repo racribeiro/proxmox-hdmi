@@ -26,12 +26,46 @@ class FakeQuery:
         return "TIME", self.seekable, 0, -1
 
 
+class FakeElement:
+    def __init__(self):
+        self.props = {}
+        self.handlers = {}
+
+    def connect(self, signal, handler, *args):
+        self.handlers[signal] = (handler, args)
+
+    def set_property(self, name, value):
+        self.props[name] = value
+
+
 class FakePipe:
     def __init__(self, desc):
         self.desc = desc
         self.bus = FakeBus()
         self.seekable = True
         self.seeks = []
+        self.elements = {"d": FakeElement(), "out": FakeElement()}
+        self.added = []
+        self.removed = []
+        self.states = []
+        self.start_result = "ASYNC"
+        self.device_at_start = None
+
+    created = []
+
+    @staticmethod
+    def new(_name):
+        FakePipe.created.append(FakePipe("wrapper"))
+        return FakePipe.created[-1]
+
+    def get_by_name(self, name):
+        return self.elements[name]
+
+    def add(self, element):
+        self.added.append(element)
+
+    def remove(self, element):
+        self.removed.append(element)
 
     def query(self, query):
         query.seekable = self.seekable
@@ -44,8 +78,43 @@ class FakePipe:
     def get_bus(self):
         return self.bus
 
-    def set_state(self, _state):
-        return "ASYNC"
+    def set_state(self, state):
+        self.states.append(state)
+        if state == "PLAYING":
+            self.device_at_start = self.elements["out"].props.get("device")
+        return self.start_result if state == "PLAYING" else "SUCCESS"
+
+
+class FakeBin:
+    def __init__(self, desc):
+        self.desc = desc
+        self.synced = False
+        self.states = []
+        self.sink = FakePad(None)
+
+    def set_state(self, state):
+        self.states.append(state)
+
+    def sync_state_with_parent(self):
+        self.synced = True
+
+    def get_static_pad(self, _name):
+        return self.sink
+
+
+class FakePad:
+    def __init__(self, caps_name, link_result="OK"):
+        self.caps_name = caps_name
+        self.link_result = link_result
+        self.linked_to = None
+
+    def get_current_caps(self):
+        structure = types.SimpleNamespace(get_name=lambda: self.caps_name)
+        return types.SimpleNamespace(get_structure=lambda _i: structure)
+
+    def link(self, other):
+        self.linked_to = other
+        return self.link_result
 
 
 class FakeMessage:
@@ -59,12 +128,13 @@ class FakeMessage:
 
 
 class FakeBusMessage:
-    def __init__(self, kind):
+    def __init__(self, kind, text="boom"):
         self.type = kind
+        self.text = text
         self.src = types.SimpleNamespace(get_name=lambda: "element")
 
     def parse_error(self):
-        return types.SimpleNamespace(message="boom"), None
+        return types.SimpleNamespace(message=self.text), None
 
 
 class GLibError(Exception):
@@ -74,8 +144,11 @@ class GLibError(Exception):
 gst = types.SimpleNamespace(
     init=lambda _args: None,
     parse_launch=None,
+    parse_bin_from_description=None,
+    Pipeline=FakePipe,
+    PadLinkReturn=types.SimpleNamespace(OK="OK", NOFORMAT="NOFORMAT"),
     State=types.SimpleNamespace(PLAYING="PLAYING", NULL="NULL"),
-    StateChangeReturn=types.SimpleNamespace(FAILURE="FAILURE", ASYNC="ASYNC"),
+    StateChangeReturn=types.SimpleNamespace(FAILURE="FAILURE", ASYNC="ASYNC", SUCCESS="SUCCESS"),
     MessageType=types.SimpleNamespace(ERROR="ERROR", WARNING="WARNING", EOS="EOS", STATE_CHANGED="STATE_CHANGED"),
     BusSyncReply=types.SimpleNamespace(DROP="DROP"),
     Format=types.SimpleNamespace(TIME="TIME"),
@@ -113,15 +186,46 @@ class PlayerTest(unittest.TestCase):
 
         def parse_launch(desc):
             pipe = FakePipe(desc)
+            if desc == "lone":
+                return lone
+            if desc == "audio-out" and self.audio_start_fails:
+                pipe.start_result = "FAILURE"
             self.pipes.append(pipe)
             return pipe
 
-        patcher = mock.patch.object(engine.Gst, "parse_launch", parse_launch)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.bins = []
+        lone = FakeElement()
+        FakePipe.created = []
 
-    def player(self, save=lambda source: None, source=None):
-        return engine.Player(source or {"kind": "a"}, save, "display", lambda: None, lambda source: source["kind"], 60)
+        def parse_bin(desc, _ghost):
+            self.bins.append(FakeBin(desc))
+            return self.bins[-1]
+
+        for name, fake in (("parse_launch", parse_launch), ("parse_bin_from_description", parse_bin)):
+            patcher = mock.patch.object(engine.Gst, name, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.saved_audio = []
+        self.audio_start_fails = False
+
+    def player(self, save=lambda source: None, source=None, audio="none", resolve=lambda choice: choice, retry=60):
+        player = engine.Player(
+            source or {"kind": "a"}, save, "display", lambda: None,
+            lambda source: (source["kind"], source.get("branches")), retry,
+            audio, self.saved_audio.append, "audio-out", resolve,
+        )
+        # Runs before the Gst patches are undone, so the worker never sees the unpatched fakes.
+        self.addCleanup(self.close, player)
+        return player
+
+    def close(self, player):
+        player.close(timeout=5)
+        self.assertFalse(player.worker.is_alive(), "player worker still running 5s after close()")
+
+    def audio_player(self, audio="hw:CARD=PCH,DEV=3", resolve=lambda choice: choice, retry=60):
+        player = self.player(audio=audio, resolve=resolve, retry=retry)
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 3))
+        return player, self.pipes[1], self.pipes[2]
 
     def looping_player(self):
         player = self.player(source={"kind": "a", "loop": True})
@@ -196,6 +300,138 @@ class PlayerTest(unittest.TestCase):
             player.set({"kind": "b"})
         self.assertEqual(player.status()["source"], {"kind": "a"})
         self.assertEqual(player.generation, 0)
+
+    def test_audio_device_is_set_as_a_property_before_the_pipeline_starts(self):
+        player, _source, audio = self.audio_player(audio="auto", resolve=lambda choice: "hw:CARD=PCH,DEV=3")
+        self.assertEqual((audio.device_at_start, audio.desc), ("hw:CARD=PCH,DEV=3", "audio-out"))
+        self.assertEqual(player.status()["audio"], {
+            "selected": "auto", "active": "hw:CARD=PCH,DEV=3", "state": "starting", "error": None,
+        })
+        audio.bus.handler(None, FakeMessage(audio, "PLAYING"), None)
+        self.assertTrue(wait_for(lambda: player.status()["audio"]["state"] == "playing"))
+
+    def test_audio_choice_none_builds_no_audio_pipeline(self):
+        player = self.player(audio="none")
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 2))
+        self.assertEqual(player.status()["audio"], {"selected": "none", "active": None, "state": "off", "error": None})
+
+    def test_auto_without_a_device_builds_no_audio_pipeline_and_says_so(self):
+        player = self.player(audio="auto", resolve=lambda choice: None)
+        self.assertTrue(wait_for(lambda: player.status()["audio"]["state"] == "no-device"))
+        self.assertEqual(len(self.pipes), 2)
+
+    def test_changing_the_audio_device_rebuilds_only_the_audio_pipeline(self):
+        player, source, audio = self.audio_player()
+        player.set_audio("hw:CARD=NVidia,DEV=3")
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 4))
+        self.assertEqual((self.pipes[3].device_at_start, self.saved_audio), ("hw:CARD=NVidia,DEV=3", ["hw:CARD=NVidia,DEV=3"]))
+        self.assertEqual((audio.states[-1], source.states), ("NULL", ["PLAYING"]))
+        self.assertEqual(player.status()["audio"]["selected"], "hw:CARD=NVidia,DEV=3")
+
+    def test_switching_audio_to_none_stops_the_audio_pipeline_only(self):
+        player, source, audio = self.audio_player()
+        player.set_audio("none")
+        self.assertTrue(wait_for(lambda: audio.states[-1] == "NULL"))
+        self.assertTrue(wait_for(lambda: player.status()["audio"]["state"] == "off"))
+        self.assertEqual((len(self.pipes), source.states), (3, ["PLAYING"]))
+
+    def test_audio_error_leaves_the_source_alone_and_rebuilds_audio_after_the_retry_delay(self):
+        player, source, audio = self.audio_player(retry=0.05)
+        source.bus.handler(None, FakeMessage(source, "PLAYING"), None)
+        audio.bus.handler(None, FakeBusMessage("ERROR", "no such device"), None)
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 4))
+        self.assertEqual((audio.states[-1], source.states, player.status()["restarts"]), ("NULL", ["PLAYING"], 0))
+        self.assertIn("audio error: element: no such device", player.status()["audio"]["error"])
+        self.assertTrue(player.status()["running"])
+
+    def test_audio_that_cannot_start_is_an_error_state_with_the_source_running(self):
+        self.audio_start_fails = True
+        player = self.player(audio="hw:CARD=PCH,DEV=3", retry=60)
+        self.assertTrue(wait_for(lambda: player.status()["audio"]["state"] == "error"))
+        source = self.pipes[1]
+        source.bus.handler(None, FakeMessage(source, "PLAYING"), None)
+        self.assertTrue(wait_for(lambda: player.status()["running"]))
+        self.assertEqual(player.status()["audio"]["error"], "audio: could not start")
+
+    def test_the_same_audio_error_is_logged_once_however_often_it_repeats(self):
+        player, _source, audio = self.audio_player(retry=0.02)
+        for _ in range(3):
+            self.assertTrue(wait_for(lambda: self.pipes[-1].states and self.pipes[-1].states[-1] == "PLAYING"))
+            self.pipes[-1].bus.handler(None, FakeBusMessage("ERROR", "busy"), None)
+            count = len(self.pipes)
+            self.assertTrue(wait_for(lambda: len(self.pipes) == count + 1))
+        self.assertEqual([line for line in player.status()["log"] if "busy" in line], ["audio error: element: busy"])
+
+    def test_a_lone_element_description_is_wrapped_in_a_pipeline_before_it_plays(self):
+        player = self.player(source={"kind": "lone"})
+        self.assertTrue(wait_for(lambda: len(FakePipe.created) == 1))
+        wrapper = FakePipe.created[0]
+        self.assertEqual((len(wrapper.added), wrapper.states), (1, ["PLAYING"]))
+
+    def pad_player(self):
+        player = self.player(source={"kind": "a", "branches": {"video": "V", "audio": "A", "discard": "D"}})
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 2))
+        source = self.pipes[1]
+        handler, args = source.elements["d"].handlers["pad-added"]
+        return player, source, lambda pad: handler(source.elements["d"], pad, *args)
+
+    def test_each_media_kind_is_linked_once_and_extra_pads_are_discarded(self):
+        _player, source, pad_added = self.pad_player()
+        pads = [FakePad(name) for name in ("video/x-raw", "audio/x-raw", "video/x-raw", "text/x-raw")]
+        for pad in pads:
+            pad_added(pad)
+        self.assertEqual([b.desc for b in self.bins], ["V", "A", "D", "D"])
+        self.assertTrue(all(b.synced for b in self.bins))
+        self.assertEqual(source.added, self.bins)
+        self.assertTrue(all(pad.linked_to is b.sink for pad, b in zip(pads, self.bins)))
+
+    def test_a_video_only_stream_links_no_audio_branch(self):
+        _player, _source, pad_added = self.pad_player()
+        pad_added(FakePad("video/x-raw"))
+        self.assertEqual([b.desc for b in self.bins], ["V"])
+
+    def test_a_pad_that_fails_to_link_is_logged_and_does_not_raise(self):
+        player, source, pad_added = self.pad_player()
+        pad_added(FakePad("video/x-raw", link_result="NOFORMAT"))
+        self.assertIn("source: could not link video pad (video/x-raw): NOFORMAT", player.status()["log"])
+        self.assertEqual((source.removed, self.bins[0].states), (self.bins, ["NULL"]))
+        pad_added(FakePad("video/x-raw"))
+        self.assertEqual([b.desc for b in self.bins], ["V", "V"])
+        with mock.patch.object(engine.Gst, "parse_bin_from_description", side_effect=engine.GLib.Error("bad branch")):
+            pad_added(FakePad("audio/x-raw"))
+        self.assertIn("source: could not link a pad: bad branch", player.status()["log"])
+
+    def test_a_bin_whose_sync_raises_is_removed_once(self):
+        _player, source, pad_added = self.pad_player()
+        with mock.patch.object(FakeBin, "sync_state_with_parent", side_effect=RuntimeError("boom")):
+            pad_added(FakePad("video/x-raw"))
+        self.assertEqual(source.removed, self.bins)
+
+    def test_a_failed_link_does_not_mark_the_branch_linked(self):
+        player, source, pad_added = self.pad_player()
+        pad_added(FakePad("video/x-raw", link_result="NOFORMAT"))
+        pad_added(FakePad("video/x-raw"))
+        self.assertEqual([b.desc for b in self.bins], ["V", "V"])
+        self.assertEqual(source.removed, self.bins[:1])
+
+    def test_set_audio_shows_the_immediate_state(self):
+        player = self.player(audio="hw:CARD=PCH,DEV=3")
+        player.set_audio("none")
+        self.assertEqual(player.status()["audio"]["state"], "off")
+        player.set_audio("auto")
+        self.assertEqual(player.status()["audio"]["state"], "starting")
+
+    def test_initial_audio_state_is_known_before_the_worker_runs(self):
+        with mock.patch.object(engine.Player, "_run"):
+            off = self.player(audio="none")
+            starting = self.player(audio="auto")
+        self.assertEqual((off.status()["audio"]["state"], starting.status()["audio"]["state"]), ("off", "starting"))
+
+    def test_close_stops_every_pipeline_and_ends_the_worker(self):
+        player, _source, _audio = self.audio_player()
+        player.close(timeout=5)
+        self.assertFalse(player.worker.is_alive())
+        self.assertEqual([pipe.states[-1] for pipe in self.pipes], ["NULL", "NULL", "NULL"])
 
     def test_worker_that_dies_takes_the_process_down(self):
         exited = threading.Event()

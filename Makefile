@@ -2,13 +2,16 @@ SERVICE := hdmi-player
 PORT    := 8092
 # PLAYER_GPU=nvidia in player.env (or make start GPU=nvidia) adds the nvidia runtime override.
 GPU     ?= $(shell sed -n "s/^PLAYER_GPU=[\"' ]*\([a-z]*\).*/\1/p" player.env 2>/dev/null)
-COMPOSE := docker compose --env-file player.env $(if $(filter nvidia,$(GPU)),-f compose.yaml -f compose.nvidia.yaml)
+# Audio passthrough is added when the host has /dev/snd; PLAYER_AUDIO=0 in player.env turns it off.
+AUDIO   ?= $(shell sed -n "s/^PLAYER_AUDIO=[\"' ]*\([0-9]*\).*/\1/p" player.env 2>/dev/null)
+FILES   := -f compose.yaml $(if $(filter nvidia,$(GPU)),-f compose.nvidia.yaml) $(if $(and $(wildcard /dev/snd),$(filter-out 0,$(or $(AUDIO),1))),-f compose.audio.yaml)
+COMPOSE := docker compose --env-file player.env $(FILES)
 # The remote targets run over ssh on this host, in this checkout.
 HOST ?= proxmox-hdmi-player
 DIR  ?= ~/proxmox-hdmi-player
 
 .DEFAULT_GOAL := help
-.PHONY: help generate-token get-token build start stop restart logs ps shell url update test check-gpu deploy remote-logs remote-ps
+.PHONY: help generate-token get-token build start stop restart logs ps shell url update test check-gpu check-audio deploy remote-logs remote-ps
 
 help: ## List the targets
 	@grep -hE '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
@@ -57,6 +60,9 @@ test: ## Run the unit tests
 
 check-gpu: ## List /dev/dri and run vainfo on each render node in the running container
 	$(COMPOSE) exec $(SERVICE) sh -c 'ls -l /dev/dri; for d in /dev/dri/renderD*; do echo "== $$d"; vainfo --display drm --device $$d 2>&1 | head -20; done'
+
+check-audio: ## List the ALSA playback devices and HDMI jack state in the running container
+	$(COMPOSE) exec $(SERVICE) sh -c 'ls -l /dev/snd; aplay -l; for c in /dev/snd/controlC*; do n=$${c##*C}; echo "== card $$n"; amixer -c $$n contents | grep -A2 Jack; done'
 
 deploy: ## From a workstation: pull and start on the player host (HOST=proxmox-hdmi-player)
 	ssh $(HOST) 'cd $(DIR) && make update'

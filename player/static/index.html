@@ -13,6 +13,7 @@
   .preview { background: #000; aspect-ratio: 16 / 9; width: 100%; display: block; border-radius: 4px; object-fit: contain; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 6px 0; }
   input[type=text], input[type=password] { flex: 1; min-width: 260px; padding: 6px 8px; font: inherit; }
+  select { flex: 1; min-width: 260px; padding: 6px 8px; font: inherit; }
   button { padding: 6px 12px; font: inherit; cursor: pointer; }
   button.primary { background: var(--accent); color: #fff; border: 1px solid var(--accent); border-radius: 4px; }
   ul { list-style: none; padding: 0; margin: 0; }
@@ -74,6 +75,15 @@
   </section>
 
   <section>
+    <h2>Audio output</h2>
+    <div class="row">
+      <select id="audio-device"></select>
+      <button type="button" id="audio-refresh">Refresh</button>
+    </div>
+    <p class="muted" id="audio-status"></p>
+  </section>
+
+  <section>
     <h2>Images</h2>
     <div class="row">
       <input type="file" id="file" accept=".jpg,.jpeg,.png">
@@ -123,6 +133,7 @@ async function start() {
   refresh();
   loadImages();
   loadStreams();
+  loadAudio();
 }
 
 function describe(src) {
@@ -131,12 +142,23 @@ function describe(src) {
   return "Blank screen";
 }
 
+function audioText(a) {
+  if (a.state === "playing") return `playing on ${a.active}`;
+  if (a.state === "starting") return `starting on ${a.active}`;
+  if (a.state === "off") return "off";
+  if (a.state === "no-device") return "no HDMI device found";
+  return `error${a.error ? `: ${a.error}` : ""}`;
+}
+
+let audioEnumError = null;
+
 async function refresh() {
   try {
     const st = await (await api("/api/state")).json();
     $("dot").classList.toggle("on", st.running);
     $("now").textContent = `${describe(st.source)} · ${st.running ? "playing" : "not running"}` +
-      (st.restarts ? ` · restarted ${st.restarts}×` : "");
+      (st.restarts ? ` · restarted ${st.restarts}×` : "") + ` · audio: ${audioText(st.audio)}`;
+    $("audio-status").textContent = audioText(st.audio) + (audioEnumError ? ` · ${audioEnumError}` : "");
     $("log").textContent = st.log.join("\n") || "(none)";
     playingUri = st.source.kind === "stream" ? st.source.uri : null;
     playingLoop = st.source.kind === "stream" && st.source.loop === true;
@@ -186,6 +208,34 @@ async function loadImages() {
     li.append(label, show, del);
     ul.append(li);
   }
+}
+
+function showAudio(audio) {
+  const select = $("audio-device");
+  const add = (value, text) => {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = text;
+    select.append(option);
+  };
+  select.replaceChildren();
+  add("auto", "Automatic (HDMI)" + (audio.selected === "auto" && audio.active ? ` – now ${audio.active}` : ""));
+  add("none", "Off");
+  for (const d of audio.devices) {
+    const mark = d.connected === true ? " · connected" : d.connected === false ? " · not connected" : "";
+    add(d.id, `${d.card_name} – ${d.name} (${d.id})${mark}`);
+  }
+  if (!["auto", "none"].includes(audio.selected) && !audio.devices.some((d) => d.id === audio.selected)) {
+    add(audio.selected, `${audio.selected} (not found)`);
+  }
+  select.value = audio.selected;
+  audioEnumError = audio.enumeration_error || null;
+  $("audio-status").textContent = audioText(audio) + (audioEnumError ? ` · ${audioEnumError}` : "");
+}
+
+async function loadAudio() {
+  try { showAudio(await (await api("/api/audio")).json()); }
+  catch (e) { if (e.message !== "unauthorized") $("audio-status").textContent = e.message; }
 }
 
 function markPlaying() {
@@ -294,6 +344,13 @@ $("preset-form").onsubmit = async (ev) => {
   if (await savePreset($("stream-name").value, $("stream-uri").value.trim(), $("stream-loop").checked, editingId)) resetPresetForm();
 };
 $("preset-cancel").onclick = resetPresetForm;
+$("audio-refresh").onclick = loadAudio;
+$("audio-device").onchange = async () => {
+  try {
+    await api("/api/audio", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ device: $("audio-device").value }) });
+  } catch (e) { if (e.message !== "unauthorized") alert(e.message); }
+  loadAudio();
+};
 $("off").onclick = () => setSource({ kind: "off" });
 $("logout").onclick = () => askToken("Token forgotten. Enter it again to continue.");
 $("upload").onclick = async () => {

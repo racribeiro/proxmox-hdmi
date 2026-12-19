@@ -1,0 +1,7 @@
+# Passes the sound devices to the player for ALSA output (HDMI/DP audio). The Makefile adds it
+# when /dev/snd exists on the host, unless PLAYER_AUDIO=0 is set in player.env.
+services:
+  hdmi-player:
+    devices:
+      - /dev/snd:/dev/snd
+    group_add: ["${AUDIO_GID:-29}"]

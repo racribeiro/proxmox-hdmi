@@ -10,7 +10,9 @@ import gi
 gi.require_version("Gst", "1.0")
 from gi.repository import GLib, Gst  # noqa: E402
 
+from audio_devices import NONE  # noqa: E402
 from looping import eos_action, error_action  # noqa: E402
+from pipelines import branch_for  # noqa: E402
 
 Gst.init(None)
 
@@ -18,11 +20,19 @@ Gst.init(None)
 class Player:
     """Keeps the display pipeline PLAYING and swaps one source pipeline feeding it.
 
+    A third, persistent pipeline plays the sources' sound to an ALSA device. It is built and
+    rebuilt apart from the other two, so an audio failure never stops or restarts the video.
+
     One worker thread owns every pipeline; set() only records the wanted source and wakes it,
     so a change that lands while a pipeline is being built is picked up on the next pass.
+    describe(source) returns (description, branches); branches (or None) are linked by
+    _on_pad_added as uridecodebin exposes its pads.
     """
 
-    def __init__(self, source, save, display_desc, before_display, describe, retry_seconds):
+    def __init__(
+        self, source, save, display_desc, before_display, describe, retry_seconds,
+        audio_choice, save_audio, audio_desc, resolve_audio,
+    ):
         self.lock = threading.Lock()
         self.events = queue.Queue()
         self.source = source
@@ -37,7 +47,23 @@ class Player:
         self.restarts = 0
         self.display_up = False
         self.source_up = False
-        threading.Thread(target=self._supervise, daemon=True).start()
+        self.audio_choice = audio_choice
+        self.audio_generation = 0
+        self.save_audio = save_audio
+        self.audio_desc = audio_desc
+        self.resolve_audio = resolve_audio
+        self.audio_state = "off" if audio_choice == NONE else "starting"
+        self.audio_active = None
+        self.audio_error = None
+        self.closed = False
+        self.worker = threading.Thread(target=self._supervise, daemon=True)
+        self.worker.start()
+
+    def close(self, timeout=None):
+        with self.lock:
+            self.closed = True
+        self.events.put(None)
+        self.worker.join(timeout)
 
     def set(self, source):
         with self.lock:
@@ -45,6 +71,14 @@ class Player:
             self.source = source
             self.generation += 1
             self.restarts = 0
+        self.events.put(None)
+
+    def set_audio(self, choice):
+        with self.lock:
+            self.save_audio(choice)
+            self.audio_choice = choice
+            self.audio_generation += 1
+            self.audio_state = "off" if choice == NONE else "starting"
         self.events.put(None)
 
     def status(self):
@@ -55,20 +89,33 @@ class Player:
                 "since": self.started,
                 "restarts": self.restarts,
                 "log": list(self.log),
+                "audio": {
+                    "selected": self.audio_choice,
+                    "active": self.audio_active,
+                    "state": self.audio_state,
+                    "error": self.audio_error,
+                },
             }
 
-    def _note(self, text):
+    # The shared log is cleared on every source switch and a failing device repeats its error
+    # on every retry, so audio errors are also kept apart and logged once.
+    def _note(self, text, audio_error=False):
+        text = text[:300]
         with self.lock:
-            self.log.append(text[:300])
+            if audio_error:
+                if text == self.audio_error:
+                    return
+                self.audio_error = text
+            self.log.append(text)
 
     def _watch(self, role, pipe):
         def on_message(bus, msg, _data):
             if msg.type == Gst.MessageType.STATE_CHANGED:
-                if role == "source" and msg.src is pipe and msg.parse_state_changed()[1] == Gst.State.PLAYING:
+                if role in ("source", "audio") and msg.src is pipe and msg.parse_state_changed()[1] == Gst.State.PLAYING:
                     self.events.put((role, pipe, "up"))
             elif msg.type == Gst.MessageType.ERROR:
                 err, _ = msg.parse_error()
-                self._note(f"{role} error: {msg.src.get_name()}: {err.message}")
+                self._note(f"{role} error: {msg.src.get_name()}: {err.message}", role == "audio")
                 self.events.put((role, pipe, "error"))
             elif msg.type == Gst.MessageType.WARNING:
                 warn, _ = msg.parse_warning()
@@ -79,17 +126,76 @@ class Player:
 
         return on_message
 
-    def _start(self, role, desc):
+    def _start(self, role, desc, branches=None, device=None):
+        audio = role == "audio"
         try:
             pipe = Gst.parse_launch(desc)
         except GLib.Error as exc:
-            self._note(f"{role}: {exc.message}")
+            self._note(f"{role}: {exc.message}", audio)
             return None
+        # parse_launch returns a lone element as it is, and a stream description is only uridecodebin.
+        if not isinstance(pipe, Gst.Pipeline):
+            lone, pipe = pipe, Gst.Pipeline.new(None)
+            pipe.add(lone)
+        if branches:
+            pipe.get_by_name("d").connect("pad-added", self._on_pad_added, pipe, branches, set(), threading.Lock())
+        if device:
+            pipe.get_by_name("out").set_property("device", device)
         pipe.get_bus().set_sync_handler(self._watch(role, pipe), None)
         if pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
-            self._note(f"{role}: could not start")
+            # The bus handler has usually recorded why already.
+            if not (audio and self.audio_error):
+                self._note(f"{role}: could not start", audio)
             self._stop(pipe)
             return None
+        return pipe
+
+    # Runs on a streaming thread. Nothing may be raised here, and a branch that fails to link
+    # is only logged: the rest of the media still plays.
+    # rtspsrc can fire pad-added from several streaming threads, so choosing a branch and
+    # recording it as linked happen under one lock.
+    def _on_pad_added(self, _element, pad, pipe, branches, linked, linked_lock):
+        bin_ = None
+        try:
+            with linked_lock:
+                caps = pad.get_current_caps() or pad.query_caps(None)
+                name = caps.get_structure(0).get_name()
+                branch = branch_for(name, linked)
+                bin_ = Gst.parse_bin_from_description(branches[branch], True)
+                pipe.add(bin_)
+                bin_.sync_state_with_parent()
+                result = pad.link(bin_.get_static_pad("sink"))
+                if result != Gst.PadLinkReturn.OK:
+                    self._note(f"source: could not link {branch} pad ({name}): {result}")
+                    self._drop_bin(pipe, bin_)
+                    return
+                if branch != "discard":
+                    linked.add(branch)
+        except Exception as exc:
+            self._note(f"source: could not link a pad: {exc}")
+            self._drop_bin(pipe, bin_)
+
+    @staticmethod
+    def _drop_bin(pipe, bin_):
+        if bin_ is None:
+            return
+        try:
+            bin_.set_state(Gst.State.NULL)
+            pipe.remove(bin_)
+        except Exception:
+            pass
+
+    def _start_audio(self, choice):
+        if choice == NONE:
+            device = None
+            state = "off"
+        else:
+            device = self.resolve_audio(choice)
+            state = "no-device" if device is None else "starting"
+        pipe = self._start("audio", self.audio_desc, device=device) if device else None
+        with self.lock:
+            self.audio_active = device
+            self.audio_state = "error" if device and pipe is None else state
         return pipe
 
     @staticmethod
@@ -108,10 +214,13 @@ class Player:
             os._exit(1)
 
     def _run(self):
-        display = src = built = None
-        display_retry = src_retry = src_started = 0.0
+        display = src = built = audio = audio_built = None
+        display_retry = src_retry = src_started = audio_retry = 0.0
         src_seeked = None
         while True:
+            with self.lock:
+                if self.closed:
+                    break
             now = time.monotonic()
             if display is None and now >= display_retry:
                 self.before_display()
@@ -128,7 +237,8 @@ class Player:
                     with self.lock:
                         self.log.clear()
                 built = want
-                src = self._start("source", self.describe(want[0]))
+                desc, branches = self.describe(want[0])
+                src = self._start("source", desc, branches)
                 src_started = time.monotonic()
                 src_seeked = None
                 with self.lock:
@@ -140,7 +250,22 @@ class Player:
                 if src is None:
                     src_retry = now + self.retry_seconds
 
+            with self.lock:
+                want_audio = (self.audio_choice, self.audio_generation)
+            if want_audio != audio_built or (audio is None and audio_retry and now >= audio_retry):
+                self._stop(audio)
+                if want_audio != audio_built:
+                    with self.lock:
+                        self.audio_error = None
+                audio_built = want_audio
+                audio = self._start_audio(want_audio[0])
+                with self.lock:
+                    failed = self.audio_state == "error"
+                audio_retry = now + self.retry_seconds if failed else 0.0
+
             waits = [t - now for t, pipe in ((display_retry, display), (src_retry, src)) if pipe is None]
+            if audio is None and audio_retry:
+                waits.append(audio_retry - now)
             try:
                 event = self.events.get(timeout=max(min(waits), 0) if waits else None)
             except queue.Empty:
@@ -156,6 +281,19 @@ class Player:
                 if pipe is src:
                     with self.lock:
                         self.source_up = True
+                elif pipe is audio:
+                    with self.lock:
+                        self.audio_state = "playing"
+                        self.audio_error = None
+            elif role == "audio":
+                if pipe is audio:
+                    self._stop(audio)
+                    audio = None
+                    audio_retry = now + self.retry_seconds
+                    with self.lock:
+                        self.audio_state = "error"
+                        if kind == "eos":
+                            self.audio_error = "audio output pipeline ended"
             elif role == "display" and pipe is display:
                 self._stop(display)
                 display = None
@@ -180,6 +318,8 @@ class Player:
                     if action == "retry" and built[1] == self.generation:
                         self.restarts += 1
                 src_retry = now + (self.retry_seconds if action == "retry" else 0)
+        for pipe in (audio, src, display):
+            self._stop(pipe)
 
     def _rewind(self, pipe):
         self._note("source: end of stream, looping")

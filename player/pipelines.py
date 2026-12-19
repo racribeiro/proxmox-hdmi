@@ -2,6 +2,8 @@ CHANNEL = "hdmi"
 PREVIEW_WIDTH = 640
 
 SINK = f"intervideosink channel={CHANNEL}"
+# Fixed, so the output pipeline never renegotiates when the source's audio changes.
+AUDIO_CAPS = "audio/x-raw,format=S16LE,rate=48000,channels=2,layout=interleaved"
 
 
 def _caps(width, height, framerate):
@@ -35,22 +37,47 @@ def display_description(preview_dir, width=1920, height=1080, driver=None, bus_i
 # syntax as gst-launch, so an unvalidated URI or file name could add elements.
 # uridecodebin picks a VA-API decoder (va*dec) when the driver works and libav otherwise;
 # videoconvert maps VA frames to system memory, so the same description runs either way.
-def source_description(source, images_dir, width=1920, height=1080):
+# A stream returns its decode branches apart: the engine links each one when uridecodebin
+# exposes the matching pad, so a stream without audio (or without video) still ends cleanly.
+# A positive av_offset_ms delays the video, a negative one the audio.
+def source_description(source, images_dir, width=1920, height=1080, av_offset_ms=0):
     kind = source["kind"]
     if kind == "stream":
-        return (
-            f"uridecodebin name=d uri={source['uri']} "
-            f"d. ! videoconvert ! videoscale ! video/x-raw,format=BGRx,width={width},height={height} ! {SINK} "
-            f"d. ! audioconvert ! fakesink async=false sync=false"
-        )
+        video_sink, audio_sink = SINK, f"interaudiosink channel={CHANNEL} async=false"
+        if av_offset_ms > 0:
+            video_sink += f" ts-offset={av_offset_ms * 1_000_000}"
+        elif av_offset_ms < 0:
+            audio_sink += f" ts-offset={-av_offset_ms * 1_000_000}"
+        return f"uridecodebin name=d uri={source['uri']}", {
+            "video": f"videoconvert ! videoscale ! video/x-raw,format=BGRx,width={width},height={height} ! {video_sink}",
+            "audio": f"audioconvert ! audioresample ! {AUDIO_CAPS} ! {audio_sink}",
+            "discard": "fakesink sync=false async=false",
+        }
     if kind == "image":
         return (
             f"filesrc location={images_dir / source['name']} ! decodebin ! imagefreeze is-live=true "
             f"! videoconvert ! videoscale add-borders=true "
             f"! {_caps(width, height, '5/1')},pixel-aspect-ratio=1/1 "
             f"! {SINK}"
-        )
+        ), None
     return (
         f"videotestsrc pattern=black is-live=true "
         f"! {_caps(width, height, '1/1')} ! {SINK}"
+    ), None
+
+
+def branch_for(caps_name, linked):
+    for kind in ("video", "audio"):
+        if caps_name.startswith(f"{kind}/x-raw") and kind not in linked:
+            return kind
+    return "discard"
+
+
+# The ALSA device is set as a property by the engine, never written into this string.
+# provide-clock=false keeps every pipeline on the system clock, so alsasink absorbs the
+# sound card's drift instead of the audio clock pulling the pipeline away from the video.
+def audio_output_description():
+    return (
+        f"interaudiosrc channel={CHANNEL} ! {AUDIO_CAPS} ! audioconvert ! audioresample "
+        f"! alsasink name=out provide-clock=false"
     )

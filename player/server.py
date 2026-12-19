@@ -8,7 +8,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from pipelines import display_description, source_description
+from audio_devices import AUTO, clean_device, list_devices, resolve
+from pipelines import audio_output_description, display_description, source_description
 from streams import StreamStore, clean_name, write_private_json
 
 TOKEN = os.environ["PLAYER_TOKEN"]
@@ -33,16 +34,45 @@ def env_kms_name(name):
         raise SystemExit(f"{name} may only contain letters, digits and _.:-, got {raw!r}")
     return raw
 
+
+# Validated at startup because the device ends up on alsasink; a bad value is a config error.
+def env_audio_device(name):
+    try:
+        return clean_device(os.environ.get(name) or AUTO)
+    except ValueError as exc:
+        raise SystemExit(f"{name}: {exc}") from None
+
+
+def env_int(name, default):
+    raw = os.environ.get(name) or str(default)
+    try:
+        return int(raw)
+    except ValueError:
+        raise SystemExit(f"{name} must be an integer, got {raw!r}") from None
+
 KMS_DRIVER = env_kms_name("PLAYER_KMS_DRIVER")
 KMS_BUS_ID = env_kms_name("PLAYER_KMS_BUS_ID")
 KMS_SKIP_VSYNC = os.environ.get("PLAYER_KMS_SKIP_VSYNC") == "1"
 WIDTH = env_positive_int("PLAYER_WIDTH", "1920")
 HEIGHT = env_positive_int("PLAYER_HEIGHT", "1080")
+AUDIO_DEFAULT = env_audio_device("PLAYER_AUDIO_DEVICE")
+MAX_AV_OFFSET_MS = 10000
+
+
+def env_av_offset(name):
+    value = env_int(name, 0)
+    if abs(value) > MAX_AV_OFFSET_MS:
+        raise SystemExit(f"{name} must be between -{MAX_AV_OFFSET_MS} and {MAX_AV_OFFSET_MS}, got {value}")
+    return value
+
+
+AV_OFFSET_MS = env_av_offset("PLAYER_AV_OFFSET_MS")
 MAX_UPLOAD = 25 * 1024 * 1024
 RETRY_SECONDS = 5
 
 IMAGES = DATA / "images"
 STATE_FILE = DATA / "state.json"
+AUDIO_FILE = DATA / "audio.json"
 streams = StreamStore(DATA / "streams.json")
 STATIC = Path(__file__).with_name("static")
 
@@ -100,6 +130,22 @@ def load_source():
         return validate(json.loads(STATE_FILE.read_text()))
     except (OSError, ValueError):
         return {"kind": "off"}
+
+
+def save_audio(choice):
+    write_private_json(AUDIO_FILE, {"device": choice})
+
+
+# A saved choice overrides PLAYER_AUDIO_DEVICE; a file that is missing or unusable falls back to it.
+def load_audio():
+    try:
+        return clean_device(json.loads(AUDIO_FILE.read_text())["device"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return AUDIO_DEFAULT
+
+
+def resolve_audio(choice):
+    return resolve(choice, list_devices()[0] if choice == AUTO else [])
 
 
 # A rebuilt display pipeline numbers its frames from 0 again, so leftovers would outrank them.
@@ -171,6 +217,8 @@ class Handler(BaseHTTPRequestHandler):
             if frame is None:
                 return self._send(HTTPStatus.NO_CONTENT)
             return self._send(HTTPStatus.OK, frame, "image/jpeg")
+        if path == "/api/audio" and method in ("GET", "PUT"):
+            return self._audio(method)
         if method == "POST" and path == "/api/source":
             try:
                 source = validate(self._json_body(64 * 1024))
@@ -216,6 +264,27 @@ class Handler(BaseHTTPRequestHandler):
                 (IMAGES / name).unlink(missing_ok=True)
                 return self._send(HTTPStatus.NO_CONTENT)
         return self._error(HTTPStatus.NOT_FOUND, "not found")
+
+    def _audio(self, method):
+        if method == "PUT":
+            try:
+                body = self._json_body(4 * 1024)
+                if not isinstance(body, dict):
+                    raise ValueError("body must be a JSON object")
+                choice = clean_device(body.get("device"))
+            except ValueError as exc:
+                return self._error(HTTPStatus.BAD_REQUEST, str(exc))
+            try:
+                player.set_audio(choice)
+            except OSError:
+                return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "audio choice could not be saved")
+        devices, error = list_devices()
+        return self._json({
+            **player.status()["audio"],
+            "default": AUDIO_DEFAULT,
+            "devices": devices,
+            "enumeration_error": error,
+        })
 
     def _streams(self, method, path):
         if path == "/api/streams" and method == "GET":
@@ -278,7 +347,11 @@ if __name__ == "__main__":
         save_source,
         display_description(PREVIEW, WIDTH, HEIGHT, KMS_DRIVER, KMS_BUS_ID, KMS_SKIP_VSYNC),
         clear_preview,
-        lambda source: source_description(source, IMAGES, WIDTH, HEIGHT),
+        lambda source: source_description(source, IMAGES, WIDTH, HEIGHT, AV_OFFSET_MS),
         RETRY_SECONDS,
+        load_audio(),
+        save_audio,
+        audio_output_description(),
+        resolve_audio,
     )
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

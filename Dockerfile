@@ -10,7 +10,7 @@ RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       python3 python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-tools gstreamer1.0-plugins-base \
       gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav ca-certificates \
-      intel-media-va-driver mesa-va-drivers vainfo \
+      intel-media-va-driver mesa-va-drivers vainfo gstreamer1.0-alsa alsa-utils \
  && rm -rf /var/lib/apt/lists/*
 
 ENV PYTHONUNBUFFERED=1
