@@ -21,8 +21,14 @@ def clean_name(value):
 def write_private_json(path, data):
     tmp = path.with_name(path.name + ".part")
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as out:
+        tmp.unlink(missing_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            out = os.fdopen(fd, "w")
+        except BaseException:
+            os.close(fd)
+            raise
+        with out:
             json.dump(data, out)
             out.flush()
             os.fsync(out.fileno())

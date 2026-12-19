@@ -301,6 +301,66 @@ class PlayerTest(unittest.TestCase):
         self.assertEqual(player.status()["source"], {"kind": "a"})
         self.assertEqual(player.generation, 0)
 
+    def test_status_is_not_blocked_while_the_state_is_being_saved(self):
+        saving, release = threading.Event(), threading.Event()
+
+        def save(source):
+            saving.set()
+            release.wait(3)
+
+        player = self.player(save)
+        setter = threading.Thread(target=player.set, args=({"kind": "b"},))
+        setter.start()
+        self.addCleanup(setter.join)
+        self.addCleanup(release.set)
+        self.assertTrue(saving.wait(3))
+        status = []
+        reader = threading.Thread(target=lambda: status.append(player.status()))
+        reader.start()
+        reader.join(1)
+        self.assertFalse(reader.is_alive())
+        self.assertEqual(status[0]["source"], {"kind": "a"})
+
+    def test_status_is_not_blocked_while_the_audio_choice_is_being_saved(self):
+        saving, release = threading.Event(), threading.Event()
+
+        def save_audio(choice):
+            saving.set()
+            release.wait(3)
+
+        player = self.player()
+        player.save_audio = save_audio
+        setter = threading.Thread(target=player.set_audio, args=("auto",))
+        setter.start()
+        self.addCleanup(setter.join)
+        self.addCleanup(release.set)
+        self.assertTrue(saving.wait(3))
+        reader = threading.Thread(target=player.status)
+        reader.start()
+        reader.join(1)
+        self.assertFalse(reader.is_alive())
+
+    def test_since_is_kept_across_a_loop_seek_and_cleared_after_a_source_error(self):
+        with mock.patch.object(looping, "MIN_LOOP_SECONDS", 0):
+            player, source = self.looping_player()
+            since = player.status()["since"]
+            self.assertIsNotNone(since)
+            source.bus.handler(None, FakeBusMessage("EOS"), None)
+            self.assertTrue(wait_for(lambda: source.seeks))
+            source.bus.handler(None, FakeMessage(source, "PLAYING"), None)
+            self.assertTrue(running_after_a_pause(player))
+            self.assertEqual(player.status()["since"], since)
+        source.bus.handler(None, FakeBusMessage("ERROR"), None)
+        self.assertTrue(wait_for(lambda: not player.status()["running"]))
+        self.assertIsNone(player.status()["since"])
+
+    def test_since_is_unset_until_the_source_is_playing(self):
+        player = self.player()
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 2))
+        self.assertIsNone(player.status()["since"])
+        self.pipes[1].bus.handler(None, FakeMessage(self.pipes[1], "PLAYING"), None)
+        self.assertTrue(wait_for(lambda: player.status()["since"] is not None))
+
     def test_audio_device_is_set_as_a_property_before_the_pipeline_starts(self):
         player, _source, audio = self.audio_player(audio="auto", resolve=lambda choice: "hw:CARD=PCH,DEV=3")
         self.assertEqual((audio.device_at_start, audio.desc), ("hw:CARD=PCH,DEV=3", "audio-out"))

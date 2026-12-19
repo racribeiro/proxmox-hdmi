@@ -34,6 +34,7 @@ class Player:
         audio_choice, save_audio, audio_desc, resolve_audio,
     ):
         self.lock = threading.Lock()
+        self.save_lock = threading.Lock()
         self.events = queue.Queue()
         self.source = source
         self.generation = 0
@@ -66,19 +67,21 @@ class Player:
         self.worker.join(timeout)
 
     def set(self, source):
-        with self.lock:
+        with self.save_lock:
             self.save(source)
-            self.source = source
-            self.generation += 1
-            self.restarts = 0
+            with self.lock:
+                self.source = source
+                self.generation += 1
+                self.restarts = 0
         self.events.put(None)
 
     def set_audio(self, choice):
-        with self.lock:
+        with self.save_lock:
             self.save_audio(choice)
-            self.audio_choice = choice
-            self.audio_generation += 1
-            self.audio_state = "off" if choice == NONE else "starting"
+            with self.lock:
+                self.audio_choice = choice
+                self.audio_generation += 1
+                self.audio_state = "off" if choice == NONE else "starting"
         self.events.put(None)
 
     def status(self):
@@ -243,9 +246,8 @@ class Player:
                 src_seeked = None
                 with self.lock:
                     self.source_up = False
-                    if src is not None:
-                        self.started = time.time()
-                    elif want[1] == self.generation:
+                    self.started = None
+                    if src is None and want[1] == self.generation:
                         self.restarts += 1
                 if src is None:
                     src_retry = now + self.retry_seconds
@@ -280,7 +282,9 @@ class Player:
             if kind == "up":
                 if pipe is src:
                     with self.lock:
-                        self.source_up = True
+                        if not self.source_up:
+                            self.source_up = True
+                            self.started = time.time()
                 elif pipe is audio:
                     with self.lock:
                         self.audio_state = "playing"
@@ -315,6 +319,7 @@ class Player:
                 src = None
                 with self.lock:
                     self.source_up = False
+                    self.started = None
                     if action == "retry" and built[1] == self.generation:
                         self.restarts += 1
                 src_retry = now + (self.retry_seconds if action == "retry" else 0)

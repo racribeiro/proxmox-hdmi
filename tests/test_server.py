@@ -383,6 +383,13 @@ class StreamsApiTest(ApiTestCase):
         self.create()
         self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
 
+    def test_a_stale_part_file_does_not_loosen_the_saved_file_mode(self):
+        part = self.file.with_name(self.file.name + ".part")
+        part.write_text("old")
+        part.chmod(0o644)
+        self.create()
+        self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
+
     def test_presets_survive_a_reload_of_the_store(self):
         preset = self.create()
         self.assertEqual(StreamStore(self.file).list(), [preset])
