@@ -15,6 +15,7 @@ os.environ.setdefault("PLAYER_TOKEN", "x" * 24)
 os.environ["PLAYER_DATA"] = tempfile.mkdtemp()
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "player"))
 
+import looping  # noqa: E402
 import pipelines  # noqa: E402
 import server  # noqa: E402
 import streams as streams_module  # noqa: E402
@@ -24,7 +25,34 @@ from streams import StreamStore  # noqa: E402
 class ValidateTest(unittest.TestCase):
     def test_accepts_rtsp_stream(self):
         uri = "rtsp://127.0.0.1:8554/df8315e1-4d5a-4ee8-a90a-3192ff99d0bf"
-        self.assertEqual(server.validate({"kind": "stream", "uri": uri}), {"kind": "stream", "uri": uri})
+        self.assertEqual(
+            server.validate({"kind": "stream", "uri": uri}), {"kind": "stream", "uri": uri, "loop": False}
+        )
+
+    def test_stream_loop_is_kept_when_a_real_boolean(self):
+        for loop in (True, False):
+            source = server.validate({"kind": "stream", "uri": "rtsp://h/a", "loop": loop})
+            self.assertIs(source["loop"], loop)
+
+    def test_stream_loop_that_is_not_a_boolean_is_rejected(self):
+        for loop in ("true", 1, 0, None, [], {}):
+            with self.assertRaisesRegex(ValueError, "loop"):
+                server.validate({"kind": "stream", "uri": "rtsp://h/a", "loop": loop})
+
+    def test_loop_is_dropped_for_image_and_off(self):
+        server.IMAGES.mkdir(parents=True, exist_ok=True)
+        (server.IMAGES / "a.png").write_bytes(b"x")
+        self.assertEqual(server.validate({"kind": "off", "loop": True}), {"kind": "off"})
+        self.assertEqual(
+            server.validate({"kind": "image", "name": "a.png", "loop": True}), {"kind": "image", "name": "a.png"}
+        )
+
+    def test_saved_source_without_loop_loads_as_not_looping(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(server, "STATE_FILE", Path(tmp) / "state.json"):
+            server.STATE_FILE.write_text('{"kind": "stream", "uri": "rtsp://h/a"}')
+            self.assertEqual(server.load_source(), {"kind": "stream", "uri": "rtsp://h/a", "loop": False})
+            server.save_source({"kind": "stream", "uri": "rtsp://h/a", "loop": True})
+            self.assertIs(server.load_source()["loop"], True)
 
     def test_rejects_uri_that_would_add_pipeline_elements(self):
         for uri in ["rtsp://h/a ! filesink location=/x", "rtsp://h/a\"b", "file:///etc/passwd"]:
@@ -42,6 +70,36 @@ class ValidateTest(unittest.TestCase):
         for source in [[], "x", None, 5]:
             with self.assertRaises(ValueError):
                 server.validate(source)
+
+
+class LoopDecisionTest(unittest.TestCase):
+    def decide(self, loop, uptime, seek_ok):
+        calls = []
+        action = looping.eos_action(loop, uptime, lambda: calls.append(1) or seek_ok)
+        return action, len(calls)
+
+    def test_without_loop_it_is_the_normal_retry_and_never_seeks(self):
+        self.assertEqual(self.decide(False, 60, True), ("retry", 0))
+
+    def test_loop_seeks_when_the_source_played_long_enough(self):
+        self.assertEqual(self.decide(True, 60, True), ("seek", 1))
+
+    def test_loop_rebuilds_at_once_when_the_seek_fails(self):
+        self.assertEqual(self.decide(True, 60, False), ("rebuild", 1))
+
+    def test_an_immediate_second_end_falls_back_to_retry_without_seeking(self):
+        self.assertEqual(self.decide(True, looping.MIN_LOOP_SECONDS - 0.01, True), ("retry", 0))
+        self.assertEqual(self.decide(True, looping.MIN_LOOP_SECONDS, True), ("seek", 1))
+
+
+class ErrorDecisionTest(unittest.TestCase):
+    def test_error_right_after_our_own_seek_rebuilds_at_once_when_looping(self):
+        self.assertEqual(looping.error_action(True, 0.3), "rebuild")
+        self.assertEqual(looping.error_action(True, looping.SEEK_ERROR_SECONDS), "retry")
+
+    def test_other_errors_take_the_normal_retry(self):
+        self.assertEqual(looping.error_action(True, None), "retry")
+        self.assertEqual(looping.error_action(False, 0.3), "retry")
 
 
 def kmssink(desc):
@@ -172,15 +230,38 @@ class StreamsApiTest(ApiTestCase):
 
     def test_created_preset_is_listed_with_a_generated_id(self):
         preset = self.create(" Lobby cam ", "rtsp://h/lobby")
-        self.assertEqual((preset["name"], preset["uri"]), ("Lobby cam", "rtsp://h/lobby"))
+        self.assertEqual((preset["name"], preset["uri"], preset["loop"]), ("Lobby cam", "rtsp://h/lobby", False))
         self.assertTrue(preset["id"])
         self.assertEqual(self.call("GET", "/api/streams"), (200, {"streams": [preset]}))
 
     def test_edit_replaces_name_and_uri(self):
         preset = self.create()
         status, body = self.call("PUT", f"/api/streams/{preset['id']}", {"name": "Door", "uri": "srt://h:9000"})
-        self.assertEqual((status, body), (200, {"id": preset["id"], "name": "Door", "uri": "srt://h:9000"}))
+        self.assertEqual(
+            (status, body), (200, {"id": preset["id"], "name": "Door", "uri": "srt://h:9000", "loop": False})
+        )
         self.assertEqual(self.call("GET", "/api/streams")[1]["streams"], [body])
+
+    def test_loop_is_stored_on_create_and_changed_on_edit(self):
+        status, preset = self.call("POST", "/api/streams", {"name": "Rec", "uri": "http://h/a.mp4", "loop": True})
+        self.assertEqual((status, preset["loop"]), (201, True))
+        self.assertEqual(self.call("GET", "/api/streams")[1]["streams"], [preset])
+        status, body = self.call("PUT", f"/api/streams/{preset['id']}", {"name": "Rec", "uri": "http://h/a.mp4", "loop": False})
+        self.assertEqual((status, body["loop"]), (200, False))
+
+    def test_loop_that_is_not_a_boolean_is_400_and_stores_nothing(self):
+        for loop in ["true", 1, None]:
+            self.assertEqual(self.call("POST", "/api/streams", {"name": "x", "uri": "rtsp://h/a", "loop": loop})[0], 400, loop)
+        preset = self.create()
+        self.assertEqual(self.call("PUT", f"/api/streams/{preset['id']}", {"name": "x", "uri": "rtsp://h/a", "loop": "yes"})[0], 400)
+        self.assertEqual(self.call("GET", "/api/streams")[1], {"streams": [preset]})
+
+    def test_streams_file_from_before_loop_existed_still_loads_as_not_looping(self):
+        self.file.write_text(json.dumps([{"id": "0123abcd", "name": "a", "uri": "rtsp://h/a"}]))
+        self.assertEqual(
+            self.call("GET", "/api/streams")[1],
+            {"streams": [{"id": "0123abcd", "name": "a", "uri": "rtsp://h/a", "loop": False}]},
+        )
 
     def test_delete_removes_the_preset(self):
         preset = self.create()
@@ -242,7 +323,7 @@ class StreamsApiTest(ApiTestCase):
         self.assertEqual(self.file.with_name("streams.json.bad").read_text(), "{not json")
 
     def test_entries_without_string_fields_are_dropped(self):
-        good = {"id": "0123abcd", "name": "a", "uri": "rtsp://h/a"}
+        good = {"id": "0123abcd", "name": "a", "uri": "rtsp://h/a", "loop": False}
         self.file.write_text(json.dumps([good, {"id": 1, "name": "b", "uri": "x"}, "x", {"id": "ffffffff"}]))
         self.assertEqual(self.call("GET", "/api/streams")[1], {"streams": [good]})
 

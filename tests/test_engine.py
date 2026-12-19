@@ -9,6 +9,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "player"))
 
+import looping  # noqa: E402
+
 
 class FakeBus:
     handler = None
@@ -17,10 +19,27 @@ class FakeBus:
         self.handler = handler
 
 
+class FakeQuery:
+    seekable = None
+
+    def parse_seeking(self):
+        return "TIME", self.seekable, 0, -1
+
+
 class FakePipe:
     def __init__(self, desc):
         self.desc = desc
         self.bus = FakeBus()
+        self.seekable = True
+        self.seeks = []
+
+    def query(self, query):
+        query.seekable = self.seekable
+        return True
+
+    def seek(self, *args):
+        self.seeks.append(args)
+        return True
 
     def get_bus(self):
         return self.bus
@@ -39,6 +58,15 @@ class FakeMessage:
         return "READY", self.new_state, "VOID_PENDING"
 
 
+class FakeBusMessage:
+    def __init__(self, kind):
+        self.type = kind
+        self.src = types.SimpleNamespace(get_name=lambda: "element")
+
+    def parse_error(self):
+        return types.SimpleNamespace(message="boom"), None
+
+
 class GLibError(Exception):
     pass
 
@@ -50,6 +78,10 @@ gst = types.SimpleNamespace(
     StateChangeReturn=types.SimpleNamespace(FAILURE="FAILURE", ASYNC="ASYNC"),
     MessageType=types.SimpleNamespace(ERROR="ERROR", WARNING="WARNING", EOS="EOS", STATE_CHANGED="STATE_CHANGED"),
     BusSyncReply=types.SimpleNamespace(DROP="DROP"),
+    Format=types.SimpleNamespace(TIME="TIME"),
+    SeekFlags=types.SimpleNamespace(FLUSH=1, KEY_UNIT=4),
+    SeekType=types.SimpleNamespace(SET="SET", NONE="NONE"),
+    Query=types.SimpleNamespace(new_seeking=lambda _format: FakeQuery()),
 )
 fake_gi = types.ModuleType("gi")
 fake_gi.require_version = lambda *_args: None
@@ -88,8 +120,16 @@ class PlayerTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def player(self, save=lambda source: None):
-        return engine.Player({"kind": "a"}, save, "display", lambda: None, lambda source: source["kind"], 60)
+    def player(self, save=lambda source: None, source=None):
+        return engine.Player(source or {"kind": "a"}, save, "display", lambda: None, lambda source: source["kind"], 60)
+
+    def looping_player(self):
+        player = self.player(source={"kind": "a", "loop": True})
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 2))
+        source = self.pipes[1]
+        source.bus.handler(None, FakeMessage(source, "PLAYING"), None)
+        self.assertTrue(wait_for(lambda: player.status()["running"]))
+        return player, source
 
     def test_running_waits_for_the_source_pipeline_to_reach_playing(self):
         player = self.player()
@@ -112,6 +152,39 @@ class PlayerTest(unittest.TestCase):
 
         pipes[2].bus.handler(None, FakeMessage(pipes[2], "PLAYING"), None)
         self.assertTrue(wait_for(lambda: player.status()["running"]))
+
+    def test_end_of_a_looping_source_seeks_to_the_start_and_keeps_it_running(self):
+        with mock.patch.object(looping, "MIN_LOOP_SECONDS", 0):
+            player, source = self.looping_player()
+            source.bus.handler(None, FakeBusMessage("EOS"), None)
+            self.assertTrue(wait_for(lambda: source.seeks))
+        self.assertTrue(running_after_a_pause(player))
+        self.assertEqual((player.status()["restarts"], len(self.pipes), len(source.seeks)), (0, 2, 1))
+
+    def test_looping_source_that_cannot_seek_is_rebuilt_at_once_without_a_restart(self):
+        with mock.patch.object(looping, "MIN_LOOP_SECONDS", 0):
+            player, source = self.looping_player()
+            source.seekable = False
+            source.bus.handler(None, FakeBusMessage("EOS"), None)
+            self.assertTrue(wait_for(lambda: len(self.pipes) == 3))
+        self.assertEqual((player.status()["restarts"], source.seeks), (0, []))
+        self.assertFalse(player.status()["running"])
+
+    def test_error_soon_after_our_seek_rebuilds_the_source_at_once(self):
+        with mock.patch.object(looping, "MIN_LOOP_SECONDS", 0):
+            player, source = self.looping_player()
+            source.bus.handler(None, FakeBusMessage("EOS"), None)
+            self.assertTrue(wait_for(lambda: source.seeks))
+        source.bus.handler(None, FakeBusMessage("ERROR"), None)
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 3))
+        self.assertEqual(player.status()["restarts"], 0)
+
+    def test_looping_source_that_ends_right_after_starting_takes_the_retry_path(self):
+        player, source = self.looping_player()
+        source.bus.handler(None, FakeBusMessage("EOS"), None)
+        self.assertTrue(wait_for(lambda: player.status()["restarts"] == 1))
+        self.assertEqual((source.seeks, len(self.pipes)), ([], 2))
+        self.assertFalse(player.status()["running"])
 
     def test_failed_save_leaves_the_wanted_source_unchanged(self):
         def save(source):

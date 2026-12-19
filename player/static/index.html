@@ -23,6 +23,7 @@
   li.playing { background: #2f6fdf22; border-radius: 4px; padding-left: 6px; }
   #stream-name { flex: 0 1 200px; min-width: 140px; }
   .muted { opacity: .7; font-size: 13px; }
+  .tag { font-size: 11px; border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; opacity: .8; }
   pre { font-size: 12px; white-space: pre-wrap; max-height: 160px; overflow: auto; margin: 6px 0 0; }
   .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; background: #c33; }
   .dot.on { background: #2a2; }
@@ -53,6 +54,7 @@
     <h2>Stream</h2>
     <form class="row" id="stream-form">
       <input type="text" id="uri" placeholder="rtsp://127.0.0.1:8554/…" required>
+      <label><input type="checkbox" id="loop"> Loop</label>
       <button class="primary">Show stream</button>
       <button type="button" id="save-uri">Save…</button>
     </form>
@@ -65,6 +67,7 @@
     <form class="row" id="preset-form">
       <input type="text" id="stream-name" placeholder="Name" maxlength="60" required>
       <input type="text" id="stream-uri" placeholder="rtsp://…" required>
+      <label><input type="checkbox" id="stream-loop"> Loop</label>
       <button class="primary" id="preset-save">Save</button>
       <button type="button" id="preset-cancel" hidden>Cancel</button>
     </form>
@@ -91,6 +94,7 @@ const $ = (id) => document.getElementById(id);
 let token = localStorage.getItem(KEY);
 let previewUrl = null;
 let playingUri = null;
+let playingLoop = false;
 let editingId = null;
 
 async function api(path, opts = {}) {
@@ -122,7 +126,7 @@ async function start() {
 }
 
 function describe(src) {
-  if (src.kind === "stream") return `Stream ${src.uri}`;
+  if (src.kind === "stream") return `Stream ${src.uri}` + (src.loop ? " (looping)" : "");
   if (src.kind === "image") return `Image ${src.name}`;
   return "Blank screen";
 }
@@ -135,6 +139,7 @@ async function refresh() {
       (st.restarts ? ` · restarted ${st.restarts}×` : "");
     $("log").textContent = st.log.join("\n") || "(none)";
     playingUri = st.source.kind === "stream" ? st.source.uri : null;
+    playingLoop = st.source.kind === "stream" && st.source.loop === true;
     markPlaying();
   } catch (e) { if (e.message === "unauthorized") return; }
 }
@@ -184,7 +189,7 @@ async function loadImages() {
 }
 
 function markPlaying() {
-  for (const li of $("streams").children) li.classList.toggle("playing", li.dataset.uri === playingUri);
+  for (const li of $("streams").children) li.classList.toggle("playing", li.dataset.uri === playingUri && (li.dataset.loop === "1") === playingLoop);
 }
 
 function resetPresetForm() {
@@ -193,12 +198,12 @@ function resetPresetForm() {
   $("preset-cancel").hidden = true;
 }
 
-async function savePreset(name, uri, id = null) {
+async function savePreset(name, uri, loop, id = null) {
   try {
     await api(id ? `/api/streams/${encodeURIComponent(id)}` : "/api/streams", {
       method: id ? "PUT" : "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, uri }),
+      body: JSON.stringify({ name, uri, loop }),
     });
     loadStreams();
     return true;
@@ -225,6 +230,7 @@ async function loadStreams() {
     for (const preset of streams) {
       const li = document.createElement("li");
       li.dataset.uri = preset.uri;
+      li.dataset.loop = preset.loop ? "1" : "0";
       const label = document.createElement("div");
       label.className = "grow";
       const name = document.createElement("span");
@@ -232,17 +238,24 @@ async function loadStreams() {
       const uri = document.createElement("span");
       uri.className = "muted";
       uri.textContent = preset.uri;
+      if (preset.loop) {
+        const tag = document.createElement("span");
+        tag.className = "tag";
+        tag.textContent = "loop";
+        name.append(" ", tag);
+      }
       label.append(name, uri);
       const play = document.createElement("button");
       play.textContent = "Play";
       play.className = "primary";
-      play.onclick = () => setSource({ kind: "stream", uri: preset.uri });
+      play.onclick = () => setSource({ kind: "stream", uri: preset.uri, loop: preset.loop });
       const edit = document.createElement("button");
       edit.textContent = "Edit";
       edit.onclick = () => {
         editingId = preset.id;
         $("stream-name").value = preset.name;
         $("stream-uri").value = preset.uri;
+        $("stream-loop").checked = preset.loop;
         $("preset-cancel").hidden = false;
         $("stream-name").focus();
       };
@@ -269,16 +282,16 @@ $("login-form").onsubmit = (ev) => {
   localStorage.setItem(KEY, token);
   start();
 };
-$("stream-form").onsubmit = (ev) => { ev.preventDefault(); setSource({ kind: "stream", uri: $("uri").value.trim() }); };
+$("stream-form").onsubmit = (ev) => { ev.preventDefault(); setSource({ kind: "stream", uri: $("uri").value.trim(), loop: $("loop").checked }); };
 $("save-uri").onclick = () => {
   const uri = $("uri").value.trim();
   if (!uri) return $("uri").focus();
   const name = prompt("Name for this stream:");
-  if (name !== null) savePreset(name, uri);
+  if (name !== null) savePreset(name, uri, $("loop").checked);
 };
 $("preset-form").onsubmit = async (ev) => {
   ev.preventDefault();
-  if (await savePreset($("stream-name").value, $("stream-uri").value.trim(), editingId)) resetPresetForm();
+  if (await savePreset($("stream-name").value, $("stream-uri").value.trim(), $("stream-loop").checked, editingId)) resetPresetForm();
 };
 $("preset-cancel").onclick = resetPresetForm;
 $("off").onclick = () => setSource({ kind: "off" });

@@ -10,6 +10,8 @@ import gi
 gi.require_version("Gst", "1.0")
 from gi.repository import GLib, Gst  # noqa: E402
 
+from looping import eos_action, error_action  # noqa: E402
+
 Gst.init(None)
 
 
@@ -63,17 +65,16 @@ class Player:
         def on_message(bus, msg, _data):
             if msg.type == Gst.MessageType.STATE_CHANGED:
                 if role == "source" and msg.src is pipe and msg.parse_state_changed()[1] == Gst.State.PLAYING:
-                    self.events.put((role, pipe, True))
+                    self.events.put((role, pipe, "up"))
             elif msg.type == Gst.MessageType.ERROR:
                 err, _ = msg.parse_error()
                 self._note(f"{role} error: {msg.src.get_name()}: {err.message}")
-                self.events.put((role, pipe, False))
+                self.events.put((role, pipe, "error"))
             elif msg.type == Gst.MessageType.WARNING:
                 warn, _ = msg.parse_warning()
                 self._note(f"{role} warning: {msg.src.get_name()}: {warn.message}")
             elif msg.type == Gst.MessageType.EOS:
-                self._note(f"{role}: end of stream")
-                self.events.put((role, pipe, False))
+                self.events.put((role, pipe, "eos"))
             return Gst.BusSyncReply.DROP
 
         return on_message
@@ -108,7 +109,8 @@ class Player:
 
     def _run(self):
         display = src = built = None
-        display_retry = src_retry = 0.0
+        display_retry = src_retry = src_started = 0.0
+        src_seeked = None
         while True:
             now = time.monotonic()
             if display is None and now >= display_retry:
@@ -127,6 +129,8 @@ class Player:
                         self.log.clear()
                 built = want
                 src = self._start("source", self.describe(want[0]))
+                src_started = time.monotonic()
+                src_seeked = None
                 with self.lock:
                     self.source_up = False
                     if src is not None:
@@ -143,9 +147,12 @@ class Player:
                 continue
             if event is None:
                 continue
-            role, pipe, up = event
+            role, pipe, kind = event
             now = time.monotonic()
-            if up:
+            looping = role == "source" and pipe is src and built[0].get("loop", False)
+            if kind == "eos" and not looping:
+                self._note(f"{role}: end of stream")
+            if kind == "up":
                 if pipe is src:
                     with self.lock:
                         self.source_up = True
@@ -156,10 +163,32 @@ class Player:
                 with self.lock:
                     self.display_up = False
             elif role == "source" and pipe is src:
+                loop = built[0].get("loop", False)
+                if kind == "eos":
+                    action = eos_action(loop, now - src_started, lambda: self._rewind(src))
+                else:
+                    action = error_action(loop, None if src_seeked is None else now - src_seeked)
+                    if action == "rebuild":
+                        self._note("source: error right after loop seek, rebuilding")
+                if action == "seek":
+                    src_started = src_seeked = now
+                    continue
                 self._stop(src)
                 src = None
-                src_retry = now + self.retry_seconds
                 with self.lock:
                     self.source_up = False
-                    if built[1] == self.generation:
+                    if action == "retry" and built[1] == self.generation:
                         self.restarts += 1
+                src_retry = now + (self.retry_seconds if action == "retry" else 0)
+
+    def _rewind(self, pipe):
+        self._note("source: end of stream, looping")
+        # A seek on a live source (RTSP) is refused outright; ask first so that it logs as such.
+        query = Gst.Query.new_seeking(Gst.Format.TIME)
+        ok = pipe.query(query) and query.parse_seeking()[1] and pipe.seek(
+            1.0, Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
+            Gst.SeekType.SET, 0, Gst.SeekType.NONE, -1,
+        )
+        if not ok:
+            self._note("source: seek to start failed, rebuilding")
+        return ok

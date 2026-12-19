@@ -69,7 +69,10 @@ def validate(source):
         uri = str(source.get("uri", "")).strip()
         if not URI_RE.match(uri) or urlparse(uri).scheme not in STREAM_SCHEMES:
             raise ValueError("unsupported stream URI")
-        return {"kind": "stream", "uri": uri}
+        loop = source.get("loop", False)
+        if not isinstance(loop, bool):
+            raise ValueError("loop must be true or false")
+        return {"kind": "stream", "uri": uri, "loop": loop}
     if kind == "image":
         name = str(source.get("name", ""))
         if not NAME_RE.match(name) or not (IMAGES / name).is_file():
@@ -84,7 +87,8 @@ def clean_preset(body):
     uri = body.get("uri")
     if not isinstance(uri, str):
         raise ValueError("uri must be a string")
-    return clean_name(body.get("name")), validate({"kind": "stream", "uri": uri})["uri"]
+    stream = validate({"kind": "stream", "uri": uri, "loop": body.get("loop", False)})
+    return clean_name(body.get("name")), stream["uri"], stream["loop"]
 
 
 def save_source(source):

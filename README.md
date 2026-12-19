@@ -3,6 +3,7 @@
 Shows a stream or an image on the physical HDMI/DP output of an x86 Proxmox VE server, chosen from a web page that also shows a preview of what is on screen. A port of thor-hdmi-player.
 
 - Streams (rtsp, rtspt for RTSP over TCP, rtsps, http(s), udp, srt, rtmp) are decoded by `uridecodebin`, which picks a hardware decoder when one works (VA-API `va*dec` on Intel and AMD, NVDEC `nv*dec` on NVIDIA) and the libav software decoder otherwise, then converted and scaled to the output resolution (1920x1080 by default).
+- Loop: a stream can be marked "Loop" (`"loop": true` in `POST /api/source` and in saved streams); at end of stream, e.g. a recording served over http(s), the source seeks back to the start, or is rebuilt at once if it cannot seek, without waiting or counting a restart. A source that ends again within 1 s takes the normal retry path.
 - Images (JPEG, PNG) are uploaded through the page and letterboxed to the output resolution.
 - Saved streams: the page keeps a list of named stream addresses (up to 100, unique names) that can be added, edited, deleted and played with one click. The list is shared by every browser and kept in `./data/streams.json`; it is served by `GET/POST /api/streams` and `PUT/DELETE /api/streams/<id>`.
 - Output goes to the display through DRM/KMS (`kmssink`); "Blank the screen" shows black. The player opens the display once and keeps it open; a source switch only replaces the pipeline feeding it (through `intervideosink`/`intervideosrc`).
