@@ -68,7 +68,7 @@ Settings go in `player.env` (see `player.env.example`; `make generate-token` kee
 - `LIBVA_DRIVER_NAME=i965`: only for Haswell and older Intel GPUs.
 - `GST_PLUGIN_FEATURE_RANK`: forces a decoder, for example `vah264dec:NONE,vah265dec:NONE` for software decoding, or `avdec_h264:MAX` to prefer libav.
 
-Uploaded JPG, PNG, and MP4 files (up to 100 MB each) and the last chosen source are kept in `./data`.
+Uploaded JPG, PNG, and MP4 files (up to 100 MB each, rejected with 400 when their first bytes do not match the extension) and the last chosen source are kept in `./data`.
 
 ## Audio
 

@@ -11,6 +11,7 @@ from urllib.parse import unquote, urlparse
 from audio_devices import AUTO, clean_device, list_devices, resolve
 from pipelines import audio_output_description, display_description, source_description
 from streams import PRESET_KINDS, StreamStore, clean_name, write_private_json
+from uploads import HEAD_BYTES, matches
 from youtube import clean_page_url
 
 TOKEN = os.environ["PLAYER_TOKEN"]
@@ -294,10 +295,16 @@ class Handler(BaseHTTPRequestHandler):
             if method == "PUT":
                 try:
                     length = self._content_length(MAX_UPLOAD)
+                    head = self.rfile.read(min(HEAD_BYTES, length))
+                    if len(head) < min(HEAD_BYTES, length):
+                        raise ValueError("body shorter than Content-Length")
+                    if not matches(suffix, head):
+                        raise ValueError(f"file content is not a valid {suffix.lstrip('.').upper()}")
                     fd, tmp = tempfile.mkstemp(dir=IMAGES, prefix=".", suffix=".part")
                     try:
                         with os.fdopen(fd, "wb") as out:
-                            self._copy_body(out, length)
+                            out.write(head)
+                            self._copy_body(out, length - len(head))
                         os.chmod(tmp, 0o644)
                         os.replace(tmp, IMAGES / name)
                     except BaseException:

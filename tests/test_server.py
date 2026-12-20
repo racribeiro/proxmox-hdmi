@@ -537,6 +537,11 @@ class SaveSourceTest(unittest.TestCase):
             self.assertEqual(os.listdir(tmp), ["state.json"])
 
 
+PNG = b"\x89PNG\r\n\x1a\n"
+JPEG = b"\xff\xd8\xff\xe0"
+MP4 = b"\x00\x00\x00\x18ftypisom"
+
+
 class ImagesApiTest(ApiTestCase):
     def setUp(self):
         super().setUp()
@@ -553,7 +558,7 @@ class ImagesApiTest(ApiTestCase):
         self.assertEqual(self.call("GET", "/api/images"), (200, {"images": ["a.png"]}))
 
     def test_simultaneous_uploads_of_one_name_all_succeed(self):
-        payloads = [bytes([i]) * 512 * 1024 for i in range(16)]
+        payloads = [PNG + bytes([i]) * 512 * 1024 for i in range(16)]
         statuses = []
 
         def put(data):
@@ -591,28 +596,56 @@ class ImagesApiTest(ApiTestCase):
             real_setup(handler)
             handler.rfile = Recording(handler.rfile)
 
-        data = os.urandom(3 * 1024 * 1024 + 17)
+        data = PNG + os.urandom(3 * 1024 * 1024 + 17)
         with mock.patch.object(server.Handler, "setup", setup):
             self.assertEqual(self.call("PUT", "/api/images/a.png", data), (201, {"name": "a.png"}))
         self.assertEqual((self.images / "a.png").read_bytes(), data)
         self.assertEqual(os.listdir(self.images), ["a.png"])
         self.assertTrue(reads and 0 < max(reads) <= server.UPLOAD_CHUNK, reads)
 
+    def test_png_jpeg_and_mp4_with_matching_bytes_are_saved(self):
+        for name, data in [("a.png", PNG), ("b.jpg", JPEG), ("c.jpeg", JPEG), ("d.mp4", MP4), ("E.PNG", PNG)]:
+            self.assertEqual(self.call("PUT", f"/api/images/{name}", data + b"rest"), (201, {"name": name}))
+            self.assertEqual((self.images / name).read_bytes(), data + b"rest")
+
+    def test_bytes_that_do_not_match_the_extension_are_400_and_nothing_is_stored(self):
+        for name, data in [
+            ("x.png", b"just some text"),
+            ("x.jpg", PNG + b"rest"),
+            ("x.png", JPEG + b"rest"),
+            ("x.mp4", PNG + b"rest"),
+            ("x.png", b""),
+            ("x.png", PNG[:5]),
+        ]:
+            status, body = self.call("PUT", f"/api/images/{name}", data)
+            self.assertEqual((status, body), (400, {"error": f"file content is not a valid {name[-3:].upper()}"}), (name, data))
+        self.assertEqual(os.listdir(self.images), [])
+
+    def test_a_rejected_upload_leaves_the_stored_file_of_that_name_untouched(self):
+        self.assertEqual(self.call("PUT", "/api/images/a.png", PNG + b"old")[0], 201)
+        self.assertEqual(self.call("PUT", "/api/images/a.png", b"not a png")[0], 400)
+        self.assertEqual((self.images / "a.png").read_bytes(), PNG + b"old")
+
+    def test_a_bad_upload_name_is_400_and_nothing_is_stored(self):
+        for name in ["a.gif", "a", ".png", "a%20b.png", "a%2F..png", "a.png.txt"]:
+            self.assertEqual(self.call("PUT", f"/api/images/{name}", PNG)[0], 400, name)
+        self.assertEqual(os.listdir(self.images), [])
+
     def test_an_upload_over_the_limit_is_413_and_leaves_nothing_behind(self):
         with mock.patch.object(server, "MAX_UPLOAD", 1000):
-            self.assertEqual(self.call("PUT", "/api/images/a.png", b"x" * 1001)[0], 413)
-            self.assertEqual(self.call("PUT", "/api/images/a.png", b"x" * 1000)[0], 201)
+            self.assertEqual(self.call("PUT", "/api/images/a.png", PNG + b"x" * 993)[0], 413)
+            self.assertEqual(self.call("PUT", "/api/images/a.png", PNG + b"x" * 992)[0], 201)
         self.assertEqual(os.listdir(self.images), ["a.png"])
 
     def test_an_upload_that_cannot_be_saved_is_500_and_leaves_no_partial_file(self):
         with mock.patch.object(server.os, "replace", side_effect=OSError("disk full")):
-            self.assertEqual(self.call("PUT", "/api/images/a.png", b"x" * 10), (500, {"error": "upload could not be saved"}))
+            self.assertEqual(self.call("PUT", "/api/images/a.png", PNG + b"x" * 10), (500, {"error": "upload could not be saved"}))
         self.assertEqual(os.listdir(self.images), [])
 
     def test_an_upload_shorter_than_its_content_length_is_400_and_leaves_no_partial_file(self):
         with socket.create_connection(("127.0.0.1", self.httpd.server_port), timeout=5) as sock:
             head = f"PUT /api/images/a.png HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {server.TOKEN}\r\nContent-Length: 2000000\r\n\r\n"
-            sock.sendall(head.encode() + b"x" * 10)
+            sock.sendall(head.encode() + PNG + b"x" * 10)
             sock.shutdown(socket.SHUT_WR)
             reply = sock.recv(4096)
         self.assertTrue(reply.startswith(b"HTTP/1.0 400"), reply)
@@ -635,7 +668,7 @@ class ImagesApiTest(ApiTestCase):
 
     def test_upload_that_keeps_sending_outlives_the_timeout(self):
         with mock.patch.object(server.Handler, "timeout", 0.4):
-            reply = self.raw_put([b"x" * 10] * 4, 0.15)
+            reply = self.raw_put([PNG, b"x" * 10, b"x" * 10, b"x" * 10], 0.15)
         self.assertTrue(reply.startswith(b"HTTP/1.0 201"), reply)
 
 
