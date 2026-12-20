@@ -1,0 +1,27 @@
+from collections import namedtuple
+
+# What the bus handler queues for a BUFFERING message: the element that posted it and its percent.
+Buffer = namedtuple("Buffer", "element percent")
+
+
+class Buffering:
+    """Which elements of one source pipeline are still filling, as the GStreamer buffering protocol asks.
+
+    YouTube's two tracks buffer separately, so each posting element has its own level.
+    """
+
+    def __init__(self):
+        self.levels = {}
+        self.paused = False
+        self.live = False
+
+    def report(self, element, percent):
+        """Returns "pause" when the pipeline should pause, "resume" when it may play again, else None."""
+        self.levels[element] = percent
+        if self.live:
+            return None
+        filled = all(level >= 100 for level in self.levels.values())
+        if self.paused == filled:
+            self.paused = not filled
+            return "resume" if filled else "pause"
+        return None

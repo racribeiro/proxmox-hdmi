@@ -12,6 +12,7 @@ from gi.repository import GLib, Gst  # noqa: E402
 
 from audio_devices import NONE  # noqa: E402
 from backoff import STABLE_PLAY_SECONDS, retry_delay  # noqa: E402
+from buffering import Buffer, Buffering  # noqa: E402
 from looping import eos_action, error_action  # noqa: E402
 from pipelines import DECODERS, branch_for  # noqa: E402
 
@@ -130,6 +131,8 @@ class Player:
                 self._note(f"{role} warning: {msg.src.get_name()}: {warn.message}")
             elif msg.type == Gst.MessageType.EOS:
                 self.events.put((role, pipe, "eos"))
+            elif msg.type == Gst.MessageType.BUFFERING and role == "source":
+                self.events.put((role, pipe, Buffer(msg.src, msg.parse_buffering())))
             return Gst.BusSyncReply.DROP
 
         return on_message
@@ -231,9 +234,10 @@ class Player:
     def _run(self):
         display = src = built = audio = audio_built = pending = audio_pending = None
         display_retry = src_retry = src_started = audio_retry = 0.0
-        src_up_at = None
+        src_up_at = paused_at = None
         src_seeked = None
         src_slow = False
+        buffering = Buffering()
         failures = attempt = audio_attempt = 0
         while True:
             with self.lock:
@@ -251,7 +255,8 @@ class Player:
                 want = (self.source, self.generation)
             if want != built or (src is None and pending is None and now >= src_retry):
                 self._stop(src)
-                src = pending = src_up_at = None
+                src = pending = src_up_at = paused_at = None
+                buffering = Buffering()
                 if want != built:
                     failures = 0
                     with self.lock:
@@ -331,6 +336,17 @@ class Player:
                         failures += 1
                         src_retry = now + self._source_retry_delay(failures)
                 continue
+            if isinstance(kind, Buffer):
+                if pipe is src:
+                    action = self._buffer(src, buffering, kind)
+                    if action == "pause":
+                        paused_at = now
+                    elif action == "resume":
+                        # Time spent paused is not play: shift the start so the stable-play clock skips it.
+                        if src_up_at is not None and paused_at is not None:
+                            src_up_at += now - paused_at
+                        paused_at = None
+                continue
             looping = role == "source" and pipe is src and built[0].get("loop", False)
             if kind == "eos" and not looping:
                 self._note(f"{role}: end of stream")
@@ -376,8 +392,9 @@ class Player:
                     continue
                 self._stop(src)
                 src = None
-                played = src_up_at is not None and now - src_up_at >= STABLE_PLAY_SECONDS
-                src_up_at = None
+                played_until = now if paused_at is None else paused_at
+                played = src_up_at is not None and played_until - src_up_at >= STABLE_PLAY_SECONDS
+                src_up_at = paused_at = None
                 with self.lock:
                     self.source_up = False
                     self.started = None
@@ -429,6 +446,24 @@ class Player:
                 if want[1] == self.generation:
                     self.restarts += 1
         return pipe
+
+    def _buffer(self, pipe, buffering, buffer):
+        action = buffering.report(buffer.element, buffer.percent)
+        if action == "pause":
+            # Only a live pipeline answers NO_PREROLL, and it cannot be known before: the decoders
+            # add their sources as they go, and the first set_state(PLAYING) answers ASYNC even for a
+            # live source. A live pipeline must keep running through buffering, so the one pause it
+            # gets here is undone at once; live sources rarely post buffering at all.
+            if pipe.set_state(Gst.State.PAUSED) == Gst.StateChangeReturn.NO_PREROLL:
+                buffering.live = True
+                buffering.paused = False
+                pipe.set_state(Gst.State.PLAYING)
+                return None
+            self._note("source: buffering")
+        elif action == "resume":
+            pipe.set_state(Gst.State.PLAYING)
+            self._note("source: buffered, playing")
+        return action
 
     def _rewind(self, pipe):
         self._note("source: end of stream, looping")

@@ -51,6 +51,7 @@ class FakePipe:
         self.removed = []
         self.states = []
         self.start_result = "ASYNC"
+        self.pause_result = "SUCCESS"
         self.device_at_start = None
 
     created = []
@@ -84,6 +85,8 @@ class FakePipe:
         self.states.append(state)
         if state == "PLAYING":
             self.device_at_start = self.elements["out"].props.get("device")
+        if state == "PAUSED":
+            return self.pause_result
         return self.start_result if state == "PLAYING" else "SUCCESS"
 
 
@@ -130,13 +133,17 @@ class FakeMessage:
 
 
 class FakeBusMessage:
-    def __init__(self, kind, text="boom"):
+    def __init__(self, kind, text="boom", src=None, percent=None):
         self.type = kind
         self.text = text
-        self.src = types.SimpleNamespace(get_name=lambda: "element")
+        self.percent = percent
+        self.src = src or types.SimpleNamespace(get_name=lambda: "element")
 
     def parse_error(self):
         return types.SimpleNamespace(message=self.text), None
+
+    def parse_buffering(self):
+        return self.percent
 
 
 class GLibError(Exception):
@@ -149,9 +156,13 @@ gst = types.SimpleNamespace(
     parse_bin_from_description=None,
     Pipeline=FakePipe,
     PadLinkReturn=types.SimpleNamespace(OK="OK", NOFORMAT="NOFORMAT"),
-    State=types.SimpleNamespace(PLAYING="PLAYING", NULL="NULL"),
-    StateChangeReturn=types.SimpleNamespace(FAILURE="FAILURE", ASYNC="ASYNC", SUCCESS="SUCCESS"),
-    MessageType=types.SimpleNamespace(ERROR="ERROR", WARNING="WARNING", EOS="EOS", STATE_CHANGED="STATE_CHANGED"),
+    State=types.SimpleNamespace(PLAYING="PLAYING", PAUSED="PAUSED", NULL="NULL"),
+    StateChangeReturn=types.SimpleNamespace(
+        FAILURE="FAILURE", ASYNC="ASYNC", SUCCESS="SUCCESS", NO_PREROLL="NO_PREROLL"
+    ),
+    MessageType=types.SimpleNamespace(
+        ERROR="ERROR", WARNING="WARNING", EOS="EOS", STATE_CHANGED="STATE_CHANGED", BUFFERING="BUFFERING"
+    ),
     BusSyncReply=types.SimpleNamespace(DROP="DROP"),
     Format=types.SimpleNamespace(TIME="TIME"),
     SeekFlags=types.SimpleNamespace(FLUSH=1, KEY_UNIT=4),

@@ -40,7 +40,8 @@ Known issues and follow-ups, most important first within each group. Remove an e
 - **25 fps streams repeat about one frame in six.** The display pipeline runs at a fixed 30 fps. Matching the stream's rate needs a decision on how to handle different rates.
 - **A resolution the monitor does not support is not detected.** `PLAYER_WIDTH`/`PLAYER_HEIGHT` are passed to the caps as given.
 - **YouTube is capped at 1080p and may still get AV1.** H.264 (`vcodec^=avc1`) is tried first; a video without an H.264 track up to 1080p falls back to any MP4 video, which can be AV1. Whether that decodes in hardware on the i9 iGPU, and the CPU cost of 1080p scaled to a 4K output, are unverified.
-- **HTTP buffering is not handled.** `uridecodebin` posts buffering messages for http(s) sources, including YouTube's two tracks; the pipeline is not paused while it refills, so a slow network shows as stutter rather than a pause.
+- **A buffering pause longer than 1 s blanks the display.** The source pipeline is paused while an http(s) source refills (and YouTube's two tracks each refill), but `intervideosrc` in the display pipeline outputs black once it has had no frame for its `timeout` (1 s by default). Raising it in `display_description` would hold the last frame through the pause, and also for that long after a source stops or fails; not decided.
+- **A buffering stall has no timeout.** An http(s) source that stops delivering below 100% stays paused for good: it never reports playing and is not retried, where before it sat in PLAYING with nothing to show. A timeout that turns a long stall into a source error would hand it to the retry and backoff.
 
 ## Deployment
 
