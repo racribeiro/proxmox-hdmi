@@ -43,18 +43,20 @@ class SlowDescribeTest(PlayerHarness):
         self.assertEqual([p.desc for p in self.pipes], ["display", "b"])
 
     def test_a_lookup_result_that_lands_before_the_new_source_wake_up_is_not_started(self):
-        player, release, _calls = self.blocked_player()
-        self.assertTrue(wait_for(lambda: len(self.pipes) == 1))
-        landed = threading.Event()
+        player, release, calls = self.blocked_player()
+        self.assertTrue(wait_for(lambda: calls))
         real_put = player.events.put
 
+        def lookups():
+            return [t for t in threading.enumerate() if "_describe_later" in t.name]
+
+        # The lookup thread has put its result once it has exited, so the result is queued ahead of
+        # the wake-up that set() is about to send.
         def put(item):
             if item is None:
                 release.set()
-                self.assertTrue(landed.wait(5))
+                self.assertTrue(wait_for(lambda: not lookups()))
             real_put(item)
-            if item is not None and item[0] == "describe":
-                landed.set()
 
         with mock.patch.object(player.events, "put", put):
             player.set({"kind": "b"})
