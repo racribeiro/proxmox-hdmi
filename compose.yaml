@@ -5,13 +5,17 @@ services:
     container_name: proxmox-hdmi-player
     restart: unless-stopped
     network_mode: host
-    group_add: ["${VIDEO_GID:-44}", "${RENDER_GID:-992}"]
+    group_add: ["${VIDEO_GID:-44}", "${RENDER_GID:-992}", "${AUDIO_GID:-29}"]
     devices:
       - /dev/dri:/dev/dri
+      - /dev/snd/controlC1:/dev/snd/controlC1
+      - /dev/snd/hwC1D0:/dev/snd/hwC1D0
+      - /dev/snd/pcmC1D3p:/dev/snd/pcmC1D3p
     environment:
       PLAYER_PORT: "8092"
     env_file: player.env
     volumes:
       - ./data:/data
+      - /mnt/host-hdmi:/host-drm:ro
     tmpfs:
       - /run/preview

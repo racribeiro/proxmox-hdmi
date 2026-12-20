@@ -112,7 +112,11 @@ class Player:
                     with self.lock:
                         self.log.clear()
                 built = want
-                src = self._start("source", self.describe(want[0]))
+                try:
+                    src = self._start("source", self.describe(want[0]))
+                except Exception as exc:
+                    self._note(f"source: {str(exc)}")
+                    src = None
                 with self.lock:
                     self.source_up = src is not None
                     if src is not None:
@@ -140,7 +144,9 @@ class Player:
             elif role == "source" and pipe is src:
                 self._stop(src)
                 src = None
-                src_retry = now + self.retry_seconds
+                # Uploaded videos are presentation loops. Restart at EOS immediately so
+                # a short clip does not leave the screen blank for the network retry delay.
+                src_retry = now if built and built[0].get("kind") in {"video", "youtube"} else now + self.retry_seconds
                 with self.lock:
                     self.source_up = False
                     if built[1] == self.generation:

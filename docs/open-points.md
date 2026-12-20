@@ -4,8 +4,7 @@ Known issues and follow-ups, most important first within each group. Remove an e
 
 ## Not yet verified
 
-- **Not tested on real Proxmox hardware.** Only the unit tests and the pipelines with `fakesink` in place of `kmssink` have run (on a VM without a GPU). VA-API decode, `kmssink` on i915, taking the display from fbcon and returning it are all unconfirmed.
-- **Proxmox container steps are unconfirmed.** The `pct set` device entries, group ids and `nesting=1` in the README come from other containers on the host, not from running this player.
+- **YouTube extractor coverage is limited.** A public Blender Foundation video was verified over the direct streaming path at up to 360p. Private, age-restricted, live and member-only videos have not been checked. fbcon restoration after stopping is also unconfirmed.
 - **NVIDIA profile is untested.** `compose.nvidia.yaml`, NVDEC decoder selection and `kmssink` on nvidia-drm have never run; the NVIDIA device nodes in a container are only described, not tested.
 - **Display ownership.** A display manager on the host (`gdm`) or another container holding the same card keeps DRM master, so `kmssink` cannot start. The player only logs the error and retries every `RETRY_SECONDS`.
 - **Display rebuild after an error is untested on hardware.** A recoverable display error should rebuild the display pipeline after `RETRY_SECONDS`.
@@ -27,7 +26,7 @@ Known issues and follow-ups, most important first within each group. Remove an e
 
 ## Playback
 
-- **"Delayed linking failed" in the page's messages for streams without audio.** It comes from the `d. ! audioconvert` branch in `player/pipelines.py` and is harmless, but it looks like an error.
+- **"Delayed linking failed" can appear for network streams without audio.** The stream pipeline has an optional audio branch; YouTube uses separate video and audio tracks.
 - **25 fps streams repeat about one frame in six.** The display pipeline runs at a fixed 30 fps. Matching the stream's rate needs a decision on how to handle different rates.
-- **Streams are stretched, not letterboxed, to the output size.** A stream whose aspect ratio differs from the monitor's is distorted; images are letterboxed.
-- **A resolution the monitor does not support is not detected.** `PLAYER_WIDTH`/`PLAYER_HEIGHT` are passed to the caps as given.
+- **Streams and uploaded MP4s are stretched to the output size.** A source whose aspect ratio differs from the monitor's is distorted; images are letterboxed.
+- **Active resolution may not be exposed inside an LXC.** The player reads the active DRM connector mode when available; `PLAYER_WIDTH`/`PLAYER_HEIGHT` remain the fallback when the host does not expose that sysfs attribute to the container.

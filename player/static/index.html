@@ -60,6 +60,15 @@
   </section>
 
   <section>
+    <h2>YouTube</h2>
+    <form class="row" id="youtube-form">
+      <input type="url" id="youtube-url" placeholder="https://www.youtube.com/watch?v=…" required>
+      <button class="primary">Play on HDMI</button>
+    </form>
+    <p class="muted">The player streams video and audio directly from YouTube (up to 360p) to the HDMI display.</p>
+  </section>
+
+  <section>
     <h2>Saved streams</h2>
     <ul id="streams"></ul>
     <form class="row" id="preset-form">
@@ -71,9 +80,9 @@
   </section>
 
   <section>
-    <h2>Images</h2>
+    <h2>Images and videos</h2>
     <div class="row">
-      <input type="file" id="file" accept=".jpg,.jpeg,.png">
+      <input type="file" id="file" accept=".jpg,.jpeg,.png,.mp4">
       <button id="upload">Upload</button>
     </div>
     <ul id="images"></ul>
@@ -92,6 +101,22 @@ let token = localStorage.getItem(KEY);
 let previewUrl = null;
 let playingUri = null;
 let editingId = null;
+let refreshTimer = null;
+let previewTimer = null;
+
+function stopPolling() {
+  if (refreshTimer) clearInterval(refreshTimer);
+  if (previewTimer) clearInterval(previewTimer);
+  refreshTimer = previewTimer = null;
+}
+
+function startPolling() {
+  if (refreshTimer) return;
+  refresh();
+  refreshPreview();
+  refreshTimer = setInterval(refresh, 2000);
+  previewTimer = setInterval(refreshPreview, 500);
+}
 
 async function api(path, opts = {}) {
   const res = await fetch(path, { ...opts, headers: { ...(opts.headers || {}), Authorization: `Bearer ${token}` } });
@@ -101,6 +126,7 @@ async function api(path, opts = {}) {
 }
 
 function askToken(message) {
+  stopPolling();
   localStorage.removeItem(KEY);
   token = null;
   $("app").hidden = true;
@@ -112,22 +138,30 @@ function askToken(message) {
 
 async function start() {
   if (!token) return askToken("Enter the player's token. It is kept in this browser.");
-  const res = await fetch("/api/auth", { headers: { Authorization: `Bearer ${token}` } });
+  let res;
+  try {
+    res = await fetch("/api/auth", { headers: { Authorization: `Bearer ${token}` } });
+  } catch {
+    return askToken("Player service is unavailable. Enter the token again when it is ready.");
+  }
   if (res.status !== 204) return askToken("The saved token did not match. Enter it again.");
   $("login").hidden = true;
   $("app").hidden = false;
-  refresh();
+  startPolling();
   loadImages();
   loadStreams();
 }
 
 function describe(src) {
   if (src.kind === "stream") return `Stream ${src.uri}`;
+  if (src.kind === "youtube") return `YouTube ${src.url}`;
   if (src.kind === "image") return `Image ${src.name}`;
+  if (src.kind === "video") return `Video ${src.name}`;
   return "Blank screen";
 }
 
 async function refresh() {
+  if (!token || $("app").hidden) return;
   try {
     const st = await (await api("/api/state")).json();
     $("dot").classList.toggle("on", st.running);
@@ -170,7 +204,7 @@ async function loadImages() {
     const show = document.createElement("button");
     show.textContent = "Show";
     show.className = "primary";
-    show.onclick = () => setSource({ kind: "image", name });
+    show.onclick = () => setSource({ kind: /\.mp4$/i.test(name) ? "video" : "image", name });
     const del = document.createElement("button");
     del.textContent = "Delete";
     del.onclick = async () => {
@@ -270,6 +304,7 @@ $("login-form").onsubmit = (ev) => {
   start();
 };
 $("stream-form").onsubmit = (ev) => { ev.preventDefault(); setSource({ kind: "stream", uri: $("uri").value.trim() }); };
+$("youtube-form").onsubmit = (ev) => { ev.preventDefault(); setSource({ kind: "youtube", url: $("youtube-url").value.trim() }); };
 $("save-uri").onclick = () => {
   const uri = $("uri").value.trim();
   if (!uri) return $("uri").focus();
@@ -294,8 +329,6 @@ $("upload").onclick = async () => {
   } catch (e) { if (e.message !== "unauthorized") alert(e.message); }
 };
 
-setInterval(refresh, 2000);
-setInterval(refreshPreview, 500);
 start();
 </script>
 </body>

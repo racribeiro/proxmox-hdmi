@@ -10,8 +10,15 @@ RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       python3 python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-tools gstreamer1.0-plugins-base \
       gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav ca-certificates \
-      intel-media-va-driver mesa-va-drivers vainfo \
+      gstreamer1.0-alsa curl unzip \
+      intel-media-va-driver i965-va-driver-shaders mesa-va-drivers vainfo \
  && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_linux -o /usr/local/bin/yt-dlp \
+ && echo '57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a  /usr/local/bin/yt-dlp' | sha256sum -c - \
+ && chmod 0755 /usr/local/bin/yt-dlp
+
+RUN yt-dlp --version
 
 ENV PYTHONUNBUFFERED=1
 
