@@ -12,7 +12,7 @@ from gi.repository import GLib, Gst  # noqa: E402
 
 from audio_devices import NONE  # noqa: E402
 from backoff import STABLE_PLAY_SECONDS, retry_delay  # noqa: E402
-from buffering import Buffer, Buffering  # noqa: E402
+from buffering import STALL_SECONDS, Buffer, Buffering  # noqa: E402
 from looping import eos_action, error_action  # noqa: E402
 from pipelines import DECODERS, branch_for  # noqa: E402
 
@@ -301,10 +301,14 @@ class Player:
                 waits.append(src_retry - now)
             if audio is None and audio_retry:
                 waits.append(audio_retry - now)
+            if paused_at is not None:
+                waits.append(paused_at + STALL_SECONDS - now)
             try:
                 event = self.events.get(timeout=max(min(waits), 0) if waits else None)
             except queue.Empty:
-                continue
+                if paused_at is None or time.monotonic() < paused_at + STALL_SECONDS:
+                    continue
+                event = ("source", src, "stall")
             if event is None:
                 continue
             role, pipe, kind = event
@@ -350,6 +354,8 @@ class Player:
             looping = role == "source" and pipe is src and built[0].get("loop", False)
             if kind == "eos" and not looping:
                 self._note(f"{role}: end of stream")
+            elif kind == "stall":
+                self._note(f"source: stalled while buffering for {STALL_SECONDS:g} s")
             if kind == "up":
                 if pipe is src:
                     with self.lock:
@@ -383,6 +389,8 @@ class Player:
                 loop = built[0].get("loop", False)
                 if kind == "eos":
                     action = eos_action(loop, now - src_started, lambda: self._rewind(src))
+                elif kind == "stall":
+                    action = "retry"
                 else:
                     action = error_action(loop, None if src_seeked is None else now - src_seeked)
                     if action == "rebuild":

@@ -3,6 +3,10 @@ from collections import namedtuple
 # What the bus handler queues for a BUFFERING message: the element that posted it and its percent.
 Buffer = namedtuple("Buffer", "element percent")
 
+# A source paused for buffering that is still below 100% after this long has stopped delivering;
+# a slow link refills in well under it, and the picture has been black the whole time.
+STALL_SECONDS = 30
+
 
 class Buffering:
     """Which elements of one source pipeline are still filling, as the GStreamer buffering protocol asks.

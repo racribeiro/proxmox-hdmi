@@ -95,3 +95,42 @@ class BufferingTest(PlayerHarness):
             waits = lambda: [line for line in player.status()["log"] if line.startswith("source: retrying in")]
             self.assertTrue(wait_for(lambda: len(waits()) >= 2))
             self.assertEqual(waits()[:2], ["source: retrying in 0.01 s", "source: retrying in 0.02 s"])
+
+    def stalls(self, player):
+        return [line for line in player.status()["log"] if line.startswith("source: stalled")]
+
+    def test_a_pause_that_outlasts_the_stall_limit_stops_the_source_and_rebuilds_it(self):
+        with mock.patch.object(engine, "STALL_SECONDS", 0.05):
+            player, source = self.playing_source()
+            player.retry_seconds = 0.05
+            self.buffering(source, Queue(), 10)
+            self.assertTrue(self.settled(source, ["PLAYING", "PAUSED"]))
+            self.assertTrue(wait_for(lambda: len(self.pipes) == 3))
+            self.assertEqual(source.states[-1], "NULL")
+            self.assertEqual(self.stalls(player), ["source: stalled while buffering for 0.05 s"])
+            self.assertFalse(player.status()["running"])
+
+    def test_a_resume_before_the_stall_limit_cancels_it(self):
+        with mock.patch.object(engine, "STALL_SECONDS", 0.2):
+            player, source = self.playing_source()
+            queue = Queue()
+            self.buffering(source, queue, 10)
+            self.assertTrue(self.settled(source, ["PLAYING", "PAUSED"]))
+            self.buffering(source, queue, 100)
+            self.assertTrue(self.settled(source, ["PLAYING", "PAUSED", "PLAYING"]))
+            time.sleep(0.4)
+            self.assertEqual(len(self.pipes), 2)
+            self.assertFalse(self.stalls(player))
+            self.assertTrue(player.status()["running"])
+
+    def test_consecutive_stalls_of_a_slow_source_back_off(self):
+        with mock.patch.object(engine, "STALL_SECONDS", 0.03):
+            player = self.player(source={"kind": "yt"}, slow=lambda src: True, retry=0.01)
+            for built in (2, 3):
+                self.assertTrue(wait_for(lambda: len(self.pipes) == built))
+                source = self.pipes[built - 1]
+                source.bus.handler(None, FakeMessage(source, "PLAYING"), None)
+                self.buffering(source, Queue(), 10)
+            waits = lambda: [line for line in player.status()["log"] if line.startswith("source: retrying in")]
+            self.assertTrue(wait_for(lambda: len(waits()) >= 2))
+            self.assertEqual(waits()[:2], ["source: retrying in 0.01 s", "source: retrying in 0.02 s"])
