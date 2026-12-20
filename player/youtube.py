@@ -5,7 +5,11 @@ from urllib.parse import urlparse, urlsplit
 
 HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be", "www.youtu.be"}
 MAX_PAGE_URL = 2048
-FORMAT = "bestvideo[ext=mp4][height<=360]+bestaudio[ext=m4a]/best[height<=360]"
+FORMAT = (
+    "bestvideo[ext=mp4][vcodec^=avc1][height<=1080]+bestaudio[ext=m4a]"
+    "/bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]"
+    "/best[height<=1080]"
+)
 # yt-dlp normally answers in a few seconds; this bounds a hung extractor or network.
 TIMEOUT_SECONDS = 45
 DIRECT_URL_RE = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@$&=+%,;-]+$")

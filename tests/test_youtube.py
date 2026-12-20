@@ -89,6 +89,11 @@ class MediaUrisTest(unittest.TestCase):
         self.assertEqual(kwargs["timeout"], 45)
         self.assertNotIn("shell", kwargs)
 
+    def test_format_prefers_h264_up_to_1080p(self):
+        choices = youtube.FORMAT.split("/")
+        self.assertIn("[vcodec^=avc1]", choices[0])
+        self.assertTrue(all("[height<=1080]" in c for c in choices))
+
     def test_returns_the_video_and_audio_urls_quoted_for_the_pipeline(self):
         self.assertEqual(youtube.media_uris("https://youtu.be/x", FakeRun(f"{VIDEO}\n{AUDIO}\n")), [f'"{VIDEO}"', f'"{AUDIO}"'])
         self.assertEqual(youtube.media_uris("https://youtu.be/x", FakeRun(f"{VIDEO}\n")), [f'"{VIDEO}"'])
