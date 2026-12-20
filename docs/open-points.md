@@ -29,6 +29,7 @@ Known issues and follow-ups, most important first within each group. Remove an e
 
 ## Robustness
 
+- **A rejected upload may reach the browser as a network error.** A 400 (wrong file signature) or 413 is sent before the body is read, and the connection closes with the rest of the upload unread, which can make the kernel reset it; over loopback curl still gets the response, but a browser on another machine may show a network failure instead of the message. Draining the body (bounded) or shutting down the write side and reading briefly before closing would avoid it. Untested off loopback.
 - **A GStreamer crash takes down the whole server.** Pipelines run in-process, so a segfault in a decoder kills the service; compose's `restart: unless-stopped` brings it back in a few seconds.
 - **A stream that hangs on teardown blocks switches.** `_stop` calls `set_state(NULL)` on the single worker thread with no timeout (`player/engine.py`); later switches are saved but not applied until it returns. Move the source teardown to a helper thread if it shows up.
 

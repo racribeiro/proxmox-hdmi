@@ -626,16 +626,17 @@ class ImagesApiTest(ApiTestCase):
             self.assertEqual((self.images / name).read_bytes(), data + b"rest")
 
     def test_bytes_that_do_not_match_the_extension_are_400_and_nothing_is_stored(self):
-        for name, data in [
-            ("x.png", b"just some text"),
-            ("x.jpg", PNG + b"rest"),
-            ("x.png", JPEG + b"rest"),
-            ("x.mp4", PNG + b"rest"),
-            ("x.png", b""),
-            ("x.png", PNG[:5]),
+        for name, data, kind in [
+            ("x.png", b"just some text", "PNG"),
+            ("x.jpg", PNG + b"rest", "JPG"),
+            ("x.png", JPEG + b"rest", "PNG"),
+            ("x.mp4", PNG + b"rest", "MP4"),
+            ("x.png", b"", "PNG"),
+            ("x.png", PNG[:5], "PNG"),
+            ("x.jpeg", PNG + b"rest", "JPEG"),
         ]:
             status, body = self.call("PUT", f"/api/images/{name}", data)
-            self.assertEqual((status, body), (400, {"error": f"file content is not a valid {name[-3:].upper()}"}), (name, data))
+            self.assertEqual((status, body), (400, {"error": f"file content is not a valid {kind}"}), (name, data))
         self.assertEqual(os.listdir(self.images), [])
 
     def test_a_rejected_upload_leaves_the_stored_file_of_that_name_untouched(self):
