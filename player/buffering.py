@@ -4,7 +4,9 @@ from collections import namedtuple
 Buffer = namedtuple("Buffer", "element percent")
 
 # A source paused for buffering that is still below 100% after this long has stopped delivering;
-# a slow link refills in well under it, and the picture has been black the whole time.
+# a slow link refills in well under it, and the picture has been black the whole time. It is the
+# backstop for an http connection that stays up but starves: a silent one hits souphttpsrc's own
+# 15 s timeout first, which reconnects with a Range request or fails into the error retry.
 STALL_SECONDS = 30
 
 
