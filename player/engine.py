@@ -309,9 +309,12 @@ class Player:
             if kind == "up":
                 if pipe is src:
                     with self.lock:
-                        if not self.source_up:
+                        first_up = not self.source_up
+                        if first_up:
                             self.source_up = True
                             self.started = time.time()
+                    if first_up:
+                        self._note("source: playing")
                 elif pipe is audio:
                     with self.lock:
                         self.audio_state = "playing"

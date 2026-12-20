@@ -365,6 +365,12 @@ class PlayerTest(PlayerHarness):
         self.pipes[1].bus.handler(None, FakeMessage(self.pipes[1], "PLAYING"), None)
         self.assertTrue(wait_for(lambda: player.status()["since"] is not None))
 
+    def test_log_says_playing_once_the_source_is_up(self):
+        player = self.player()
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 2))
+        self.pipes[1].bus.handler(None, FakeMessage(self.pipes[1], "PLAYING"), None)
+        self.assertTrue(wait_for(lambda: player.status()["log"][-1:] == ["source: playing"]))
+
     def test_audio_device_is_set_as_a_property_before_the_pipeline_starts(self):
         player, _source, audio = self.audio_player(audio="auto", resolve=lambda choice: "hw:CARD=PCH,DEV=3")
         self.assertEqual((audio.device_at_start, audio.desc), ("hw:CARD=PCH,DEV=3", "audio-out"))
