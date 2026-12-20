@@ -1,5 +1,6 @@
 import re
 import subprocess
+import threading
 from urllib.parse import urlparse, urlsplit
 
 HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be", "www.youtu.be"}
@@ -10,6 +11,42 @@ TIMEOUT_SECONDS = 45
 DIRECT_URL_RE = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@$&=+%,;-]+$")
 
 
+class Superseded(subprocess.SubprocessError):
+    def __str__(self):
+        return "a newer lookup replaced this one"
+
+
+_current = None
+_current_lock = threading.Lock()
+
+
+# A token holder can switch sources faster than yt-dlp answers; keeping one lookup in flight
+# bounds the processes, and the one that is replaced fails as Superseded (its result is stale).
+def run_exclusive(argv, timeout, popen=subprocess.Popen):
+    global _current
+    with _current_lock:
+        if _current is not None:
+            _current[0].kill()
+            _current[1].set()
+        proc = popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        mine = _current = (proc, threading.Event())
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
+    finally:
+        with _current_lock:
+            if _current is mine:
+                _current = None
+    if mine[1].is_set():
+        raise Superseded()
+    if proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, argv, stdout, stderr)
+    return subprocess.CompletedProcess(argv, 0, stdout, stderr)
+
+
 def clean_page_url(value):
     url = str(value or "").strip()
     try:
@@ -17,7 +54,7 @@ def clean_page_url(value):
         ok = parsed.scheme == "https" and parsed.hostname in HOSTS and bool(parsed.path)
     except ValueError:
         ok = False
-    if not ok or len(url) > MAX_PAGE_URL or any(ord(char) < 33 or ord(char) == 127 for char in url):
+    if not ok or len(url) > MAX_PAGE_URL or not DIRECT_URL_RE.fullmatch(url):
         raise ValueError("enter an HTTPS YouTube video URL")
     return url
 
@@ -32,13 +69,10 @@ def gst_uri(url):
 
 # Returns one quoted URI (video with audio) or two (video, then audio). Slow: callers keep it
 # off the engine worker and off request threads.
-def media_uris(page_url, run=subprocess.run):
+def media_uris(page_url, run=run_exclusive):
     try:
         result = run(
-            ["yt-dlp", "--ignore-config", "--no-warnings", "--no-playlist", "-f", FORMAT, "-g", "--", page_url],
-            check=True,
-            capture_output=True,
-            text=True,
+            ["yt-dlp", "--ignore-config", "--no-warnings", "--no-playlist", "--use-extractors", "youtube", "-f", FORMAT, "-g", "--", page_url],
             timeout=TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:

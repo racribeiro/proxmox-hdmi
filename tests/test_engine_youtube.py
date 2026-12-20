@@ -42,6 +42,26 @@ class SlowDescribeTest(PlayerHarness):
         self.assertFalse(wait_for(lambda: len(self.pipes) > 2))
         self.assertEqual([p.desc for p in self.pipes], ["display", "b"])
 
+    def test_a_lookup_result_that_lands_before_the_new_source_wake_up_is_not_started(self):
+        player, release, _calls = self.blocked_player()
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 1))
+        landed = threading.Event()
+        real_put = player.events.put
+
+        def put(item):
+            if item is None:
+                release.set()
+                self.assertTrue(landed.wait(5))
+            real_put(item)
+            if item is not None and item[0] == "describe":
+                landed.set()
+
+        with mock.patch.object(player.events, "put", put):
+            player.set({"kind": "b"})
+        self.assertTrue(wait_for(lambda: len(self.pipes) >= 2))
+        self.assertFalse(wait_for(lambda: len(self.pipes) > 2))
+        self.assertEqual([p.desc for p in self.pipes], ["display", "b"])
+
     def test_every_retry_and_loop_rebuild_looks_the_media_up_again_but_a_seek_does_not(self):
         calls = []
 

@@ -1,4 +1,5 @@
 import subprocess
+import threading
 import unittest
 from unittest import mock
 
@@ -24,6 +25,34 @@ class FakeRun:
         return subprocess.CompletedProcess(argv, 0, self.stdout, "")
 
 
+class FakeProc:
+    def __init__(self, stdout="", returncode=0):
+        self.stdout, self.returncode = stdout, returncode
+        self.finish = threading.Event()
+        self.killed = False
+
+    def communicate(self, timeout=None):
+        if not self.finish.wait(timeout):
+            raise subprocess.TimeoutExpired(["yt-dlp"], timeout)
+        return self.stdout, "boom"
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+        self.finish.set()
+
+
+class FakePopen:
+    def __init__(self, *procs):
+        self.procs = list(procs)
+        self.started = []
+
+    def __call__(self, argv, **kwargs):
+        proc = self.procs.pop(0)
+        self.started.append(proc)
+        return proc
+
+
 class PageUrlTest(unittest.TestCase):
     def test_accepts_https_youtube_links(self):
         for url in ["https://www.youtube.com/watch?v=aqz-KE-bpKQ", "https://youtu.be/aqz-KE-bpKQ",
@@ -38,6 +67,13 @@ class PageUrlTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "YouTube", msg=repr(url)):
                 youtube.clean_page_url(url)
 
+    def test_rejects_characters_that_make_parsers_disagree_about_the_host(self):
+        for url in ["https://evil.example\\@youtube.com/x", 'https://youtu.be/a"b', "https://youtu.be/a<b>",
+                    "https://youtu.be/a'b", "https://youtu.be/a`b", "https://youtu.be/a{b}", "https://youtu.be/a|b",
+                    "https://youtu.be/a^b", "https://youtu.be/\u00e9", "https://youtu.be/a\tb"]:
+            with self.assertRaisesRegex(ValueError, "YouTube", msg=repr(url)):
+                youtube.clean_page_url(url)
+
 
 class MediaUrisTest(unittest.TestCase):
     def test_runs_yt_dlp_without_a_shell_with_a_timeout_and_the_link_after_the_options(self):
@@ -48,6 +84,8 @@ class MediaUrisTest(unittest.TestCase):
         self.assertIn("--ignore-config", argv)
         self.assertEqual(argv[argv.index("-f") + 1], youtube.FORMAT)
         self.assertEqual(argv[-2:], ["--", "https://youtu.be/x"])
+        self.assertEqual(argv[argv.index("--use-extractors") + 1], "youtube")
+        self.assertLess(argv.index("--use-extractors"), argv.index("--"))
         self.assertEqual(kwargs["timeout"], 45)
         self.assertNotIn("shell", kwargs)
 
@@ -78,6 +116,46 @@ class MediaUrisTest(unittest.TestCase):
             for out in [f"{bad}\n{AUDIO}\n", f"{VIDEO}\n{bad}\n"]:
                 with self.assertRaisesRegex(ValueError, "unsafe", msg=repr(out)):
                     youtube.media_uris("https://youtu.be/x", FakeRun(out))
+
+
+class ExclusiveRunTest(unittest.TestCase):
+    def test_a_new_lookup_kills_the_one_still_running_and_that_one_fails_as_superseded(self):
+        old, new = FakeProc(), FakeProc("out\n")
+        new.finish.set()
+        popen = FakePopen(old, new)
+        outcome = []
+
+        def first():
+            try:
+                youtube.run_exclusive(["yt-dlp"], 30, popen)
+            except subprocess.SubprocessError as exc:
+                outcome.append(exc)
+
+        thread = threading.Thread(target=first)
+        thread.start()
+        for _ in range(500):
+            if popen.started:
+                break
+            thread.join(0.01)
+        self.assertEqual(youtube.run_exclusive(["yt-dlp"], 30, popen).stdout, "out\n")
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(old.killed)
+        self.assertFalse(new.killed)
+        self.assertIsInstance(outcome[0], youtube.Superseded)
+
+    def test_a_lookup_that_times_out_is_killed(self):
+        proc = FakeProc()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            youtube.run_exclusive(["yt-dlp"], 0.05, FakePopen(proc))
+        self.assertTrue(proc.killed)
+
+    def test_a_failing_yt_dlp_carries_its_stderr(self):
+        failed = FakeProc("", 1)
+        failed.finish.set()
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            youtube.run_exclusive(["yt-dlp"], 5, FakePopen(failed))
+        self.assertEqual(caught.exception.stderr, "boom")
 
 
 class YoutubePipelineTest(unittest.TestCase):

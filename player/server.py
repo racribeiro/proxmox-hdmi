@@ -93,6 +93,7 @@ def env_av_offset(name):
 
 AV_OFFSET_MS = env_av_offset("PLAYER_AV_OFFSET_MS")
 MAX_UPLOAD = 100 * 1024 * 1024
+UPLOAD_CHUNK = 1024 * 1024
 RETRY_SECONDS = 5
 
 IMAGES = DATA / "images"
@@ -285,20 +286,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(HTTPStatus.BAD_REQUEST, "name must end in .jpg, .jpeg, .png or .mp4")
             if method == "PUT":
                 try:
-                    data = self._body(MAX_UPLOAD)
+                    length = self._content_length(MAX_UPLOAD)
+                    fd, tmp = tempfile.mkstemp(dir=IMAGES, prefix=".", suffix=".part")
+                    try:
+                        with os.fdopen(fd, "wb") as out:
+                            self._copy_body(out, length)
+                        os.chmod(tmp, 0o644)
+                        os.replace(tmp, IMAGES / name)
+                    except BaseException:
+                        Path(tmp).unlink(missing_ok=True)
+                        raise
                 except BodyTooLarge as exc:
                     return self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
                 except ValueError as exc:
                     return self._error(HTTPStatus.BAD_REQUEST, str(exc))
-                fd, tmp = tempfile.mkstemp(dir=IMAGES, prefix=".", suffix=".part")
-                try:
-                    with os.fdopen(fd, "wb") as out:
-                        out.write(data)
-                    os.chmod(tmp, 0o644)
-                    os.replace(tmp, IMAGES / name)
-                except BaseException:
-                    Path(tmp).unlink(missing_ok=True)
-                    raise
                 return self._json({"name": name}, HTTPStatus.CREATED)
             if method == "DELETE":
                 shown = player.status()["source"]
@@ -351,7 +352,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(HTTPStatus.NOT_FOUND, "unknown stream")
         return self._error(HTTPStatus.NOT_FOUND, "not found")
 
-    def _body(self, limit):
+    def _content_length(self, limit):
         try:
             length = int(self.headers.get("Content-Length", ""))
         except ValueError:
@@ -360,10 +361,23 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("Content-Length must not be negative")
         if length > limit:
             raise BodyTooLarge(f"body over {limit} bytes")
+        return length
+
+    def _body(self, limit):
+        length = self._content_length(limit)
         data = self.rfile.read(length)
         if len(data) != length:
             raise ValueError("body shorter than Content-Length")
         return data
+
+    def _copy_body(self, out, length):
+        remaining = length
+        while remaining:
+            chunk = self.rfile.read(min(UPLOAD_CHUNK, remaining))
+            if not chunk:
+                raise ValueError("body shorter than Content-Length")
+            out.write(chunk)
+            remaining -= len(chunk)
 
     def do_GET(self):
         self._route("GET")

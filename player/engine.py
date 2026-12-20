@@ -294,6 +294,10 @@ class Player:
             if role == "describe":
                 if pipe == pending:
                     pending = None
+                    with self.lock:
+                        current = (self.source, self.generation)
+                    if current != built:
+                        continue
                     src = self._start_source(built, kind)
                     src_started, src_seeked = now, None
                     if src is None:

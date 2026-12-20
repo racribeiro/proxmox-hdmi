@@ -511,6 +511,47 @@ class ImagesApiTest(ApiTestCase):
         self.assertIn((self.images / "a.png").read_bytes(), payloads)
         self.assertEqual(os.listdir(self.images), ["a.png"])
 
+    def test_a_large_upload_lands_intact_and_is_read_in_bounded_chunks(self):
+        reads = []
+        real_setup = server.Handler.setup
+
+        class Recording:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def read(self, size=-1):
+                reads.append(size)
+                return self.inner.read(size)
+
+            def __getattr__(self, name):
+                return getattr(self.inner, name)
+
+        def setup(handler):
+            real_setup(handler)
+            handler.rfile = Recording(handler.rfile)
+
+        data = os.urandom(3 * 1024 * 1024 + 17)
+        with mock.patch.object(server.Handler, "setup", setup):
+            self.assertEqual(self.call("PUT", "/api/images/a.png", data), (201, {"name": "a.png"}))
+        self.assertEqual((self.images / "a.png").read_bytes(), data)
+        self.assertEqual(os.listdir(self.images), ["a.png"])
+        self.assertTrue(reads and 0 < max(reads) <= server.UPLOAD_CHUNK, reads)
+
+    def test_an_upload_over_the_limit_is_413_and_leaves_nothing_behind(self):
+        with mock.patch.object(server, "MAX_UPLOAD", 1000):
+            self.assertEqual(self.call("PUT", "/api/images/a.png", b"x" * 1001)[0], 413)
+            self.assertEqual(self.call("PUT", "/api/images/a.png", b"x" * 1000)[0], 201)
+        self.assertEqual(os.listdir(self.images), ["a.png"])
+
+    def test_an_upload_shorter_than_its_content_length_is_400_and_leaves_no_partial_file(self):
+        with socket.create_connection(("127.0.0.1", self.httpd.server_port), timeout=5) as sock:
+            head = f"PUT /api/images/a.png HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {server.TOKEN}\r\nContent-Length: 2000000\r\n\r\n"
+            sock.sendall(head.encode() + b"x" * 10)
+            sock.shutdown(socket.SHUT_WR)
+            reply = sock.recv(4096)
+        self.assertTrue(reply.startswith(b"HTTP/1.0 400"), reply)
+        self.assertEqual(os.listdir(self.images), [])
+
     def raw_put(self, chunks, gap, length=None):
         with socket.create_connection(("127.0.0.1", self.httpd.server_port), timeout=5) as sock:
             length = sum(len(c) for c in chunks) if length is None else length
