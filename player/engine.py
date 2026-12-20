@@ -29,7 +29,8 @@ class Player:
     describe(source) returns (description, branches); branches (or None) are linked by
     _on_pad_added as uridecodebin exposes its pads. When slow_describe(source) is true (a link
     yt-dlp must resolve), describe runs on a helper thread and its result comes back as an event,
-    so the worker keeps serving the display, the audio and source changes meanwhile.
+    so the worker keeps serving the display, the audio and source changes meanwhile. The audio
+    device is resolved the same way (resolve_audio may run aplay and amixer, which can hang).
     """
 
     def __init__(
@@ -197,12 +198,14 @@ class Player:
         except Exception:
             pass
 
-    def _start_audio(self, choice):
+    def _start_audio(self, choice, device=None):
         if choice == NONE:
-            device = None
             state = "off"
+        elif isinstance(device, Exception):
+            self._note(f"audio: {device}", True)
+            device = None
+            state = "error"
         else:
-            device = self.resolve_audio(choice)
             state = "no-device" if device is None else "starting"
         pipe = self._start("audio", self.audio_desc, device=device) if device else None
         with self.lock:
@@ -226,12 +229,12 @@ class Player:
             os._exit(1)
 
     def _run(self):
-        display = src = built = audio = audio_built = pending = None
+        display = src = built = audio = audio_built = pending = audio_pending = None
         display_retry = src_retry = src_started = audio_retry = 0.0
         src_up_at = None
         src_seeked = None
         src_slow = False
-        failures = attempt = 0
+        failures = attempt = audio_attempt = 0
         while True:
             with self.lock:
                 if self.closed:
@@ -274,14 +277,19 @@ class Player:
                 want_audio = (self.audio_choice, self.audio_generation)
             if want_audio != audio_built or (audio is None and audio_retry and now >= audio_retry):
                 self._stop(audio)
-                if want_audio != audio_built:
-                    with self.lock:
+                audio = audio_pending = None
+                with self.lock:
+                    self.audio_active = None
+                    if want_audio != audio_built:
                         self.audio_error = None
                 audio_built = want_audio
-                audio = self._start_audio(want_audio[0])
-                with self.lock:
-                    failed = self.audio_state == "error"
-                audio_retry = now + self.retry_seconds if failed else 0.0
+                audio_retry = 0.0
+                if want_audio[0] == NONE:
+                    self._start_audio(NONE)
+                else:
+                    audio_attempt += 1
+                    audio_pending = audio_attempt
+                    threading.Thread(target=self._resolve_later, args=(want_audio[0], audio_attempt), daemon=True).start()
 
             waits = [display_retry - now] if display is None else []
             if src is None and pending is None:
@@ -296,6 +304,18 @@ class Player:
                 continue
             role, pipe, kind = event
             now = time.monotonic()
+            if role == "resolve":
+                if pipe == audio_pending:
+                    audio_pending = None
+                    with self.lock:
+                        current = (self.audio_choice, self.audio_generation)
+                    if current != audio_built:
+                        continue
+                    audio = self._start_audio(audio_built[0], kind)
+                    with self.lock:
+                        failed = self.audio_state == "error"
+                    audio_retry = now + self.retry_seconds if failed else 0.0
+                continue
             if role == "describe":
                 if pipe == pending:
                     pending = None
@@ -389,6 +409,14 @@ class Player:
 
     def _describe_later(self, source, attempt):
         self.events.put(("describe", attempt, self._describe(source)))
+
+    # resolve_audio may run aplay and amixer, so a failure of it must come back like a failed start.
+    def _resolve_later(self, choice, attempt):
+        try:
+            device = self.resolve_audio(choice)
+        except Exception as exc:
+            device = exc
+        self.events.put(("resolve", attempt, device))
 
     def _start_source(self, want, described):
         if isinstance(described, Exception):

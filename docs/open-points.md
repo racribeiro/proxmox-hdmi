@@ -32,8 +32,6 @@ Known issues and follow-ups, most important first within each group. Remove an e
 - **A GStreamer crash takes down the whole server.** Pipelines run in-process, so a segfault in a decoder kills the service; compose's `restart: unless-stopped` brings it back in a few seconds.
 - **A stream that hangs on teardown blocks switches.** `_stop` calls `set_state(NULL)` on the single worker thread with no timeout (`player/engine.py`); later switches are saved but not applied until it returns. Move the source teardown to a helper thread if it shows up.
 
-- **A slow ALSA enumeration delays source switches.** With `auto`, each audio (re)build runs `aplay` and `amixer` (2 s timeout each, per card) on the engine worker, so a slow or hung enumeration can delay a source switch by up to 2 s × (1 + cards). Fix: resolve the device outside the worker.
-
 ## Playback
 
 - **No AC3/DTS passthrough and no volume control.** Audio is decoded and played as 48 kHz stereo PCM at full level.
