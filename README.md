@@ -10,7 +10,7 @@ Shows network streams, YouTube videos, uploaded videos, and images on the physic
 - Audio: the sound of a stream, YouTube video or MP4 plays on an ALSA device, normally the HDMI/DP audio of the same output, see [Audio](#audio). Video-only media works as well and still reaches its end (which the loop needs).
 - Output goes to the display through DRM/KMS (`kmssink`); "Blank the screen" shows black. The player opens the display once and keeps it open; a source switch only replaces the pipeline feeding it (through `intervideosink`/`intervideosrc`).
 - The preview is the same frames, scaled to 640 pixels wide at 2 fps.
-- The page asks once for the token in `player.env` and keeps it in the browser's local storage.
+- The page asks once for the token in `player.env` and keeps it in the browser's local storage. A token that no longer matches is cleared and asked for again; while the player is unreachable the page keeps the token and retries every 3 seconds.
 
 ## Target and assumptions
 
