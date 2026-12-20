@@ -10,7 +10,8 @@ from urllib.parse import unquote, urlparse
 
 from audio_devices import AUTO, clean_device, list_devices, resolve
 from pipelines import audio_output_description, display_description, source_description
-from streams import StreamStore, clean_name, write_private_json
+from streams import PRESET_KINDS, StreamStore, clean_name, write_private_json
+from youtube import clean_page_url
 
 TOKEN = os.environ["PLAYER_TOKEN"]
 PORT = int(os.environ.get("PLAYER_PORT", "8092"))
@@ -18,6 +19,7 @@ DATA = Path(os.environ.get("PLAYER_DATA", "/data"))
 PREVIEW = Path(os.environ.get("PLAYER_PREVIEW", "/run/preview"))
 
 KMS_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+MODE_RE = re.compile(r"^(\d+)x(\d+)$")
 
 
 def env_positive_int(name, default):
@@ -25,6 +27,30 @@ def env_positive_int(name, default):
     if not raw.isascii() or not raw.isdigit() or int(raw) < 1:
         raise SystemExit(f"{name} must be a positive integer, got {raw!r}")
     return int(raw)
+
+
+def display_size():
+    # DRM exposes the active mode on connected connectors. Some containers hide this
+    # sysfs attribute; in that case explicit settings remain the fallback.
+    mode_paths = [Path("/host-drm/mode"), *sorted(Path("/sys/class/drm").glob("card*-*/mode"))]
+    for mode_path in mode_paths:
+        connector = mode_path.parent
+        try:
+            if (connector / "status").read_text().strip() != "connected":
+                continue
+            match = MODE_RE.fullmatch(mode_path.read_text().strip())
+            if match:
+                return int(match.group(1)), int(match.group(2))
+        except OSError:
+            continue
+    return None
+
+
+def display_dimensions():
+    detected = display_size()
+    if detected:
+        return detected
+    return env_positive_int("PLAYER_WIDTH", "1920"), env_positive_int("PLAYER_HEIGHT", "1080")
 
 
 # These values are pasted into the kmssink description that Gst.parse_launch reads.
@@ -53,8 +79,7 @@ def env_int(name, default):
 KMS_DRIVER = env_kms_name("PLAYER_KMS_DRIVER")
 KMS_BUS_ID = env_kms_name("PLAYER_KMS_BUS_ID")
 KMS_SKIP_VSYNC = os.environ.get("PLAYER_KMS_SKIP_VSYNC") == "1"
-WIDTH = env_positive_int("PLAYER_WIDTH", "1920")
-HEIGHT = env_positive_int("PLAYER_HEIGHT", "1080")
+WIDTH, HEIGHT = display_dimensions()
 AUDIO_DEFAULT = env_audio_device("PLAYER_AUDIO_DEVICE")
 MAX_AV_OFFSET_MS = 10000
 
@@ -67,7 +92,7 @@ def env_av_offset(name):
 
 
 AV_OFFSET_MS = env_av_offset("PLAYER_AV_OFFSET_MS")
-MAX_UPLOAD = 25 * 1024 * 1024
+MAX_UPLOAD = 100 * 1024 * 1024
 RETRY_SECONDS = 5
 
 IMAGES = DATA / "images"
@@ -79,6 +104,7 @@ STATIC = Path(__file__).with_name("static")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 PRESET_ID_RE = re.compile(r"[0-9a-f]{8}")
 IMAGE_EXT = {".jpg", ".jpeg", ".png"}
+VIDEO_EXT = {".mp4"}
 STREAM_SCHEMES = {"rtsp", "rtspt", "rtsps", "http", "https", "udp", "srt", "rtmp"}
 # Gst.parse_launch reads the same syntax as gst-launch, so a URI carrying whitespace,
 # quotes or "!" could add elements; only plain URI characters pass.
@@ -99,26 +125,41 @@ def validate(source):
         uri = str(source.get("uri", "")).strip()
         if not URI_RE.match(uri) or urlparse(uri).scheme not in STREAM_SCHEMES:
             raise ValueError("unsupported stream URI")
-        loop = source.get("loop", False)
-        if not isinstance(loop, bool):
-            raise ValueError("loop must be true or false")
-        return {"kind": "stream", "uri": uri, "loop": loop}
+        return {"kind": "stream", "uri": uri, "loop": clean_loop(source)}
+    if kind == "youtube":
+        return {"kind": "youtube", "url": clean_page_url(source.get("url")), "loop": clean_loop(source)}
     if kind == "image":
         name = str(source.get("name", ""))
         if not NAME_RE.match(name) or not (IMAGES / name).is_file():
             raise ValueError("unknown image")
         return {"kind": "image", "name": name}
-    raise ValueError("kind must be stream, image or off")
+    if kind == "video":
+        name = str(source.get("name", ""))
+        if Path(name).suffix.lower() not in VIDEO_EXT or not NAME_RE.match(name) or not (IMAGES / name).is_file():
+            raise ValueError("unknown MP4 video")
+        return {"kind": "video", "name": name, "loop": clean_loop(source)}
+    raise ValueError("kind must be stream, youtube, image, video or off")
 
 
+def clean_loop(source):
+    loop = source.get("loop", False)
+    if not isinstance(loop, bool):
+        raise ValueError("loop must be true or false")
+    return loop
+
+
+# A preset keeps its address in "uri" whatever its kind; a YouTube source calls it "url".
 def clean_preset(body):
     if not isinstance(body, dict):
         raise ValueError("body must be a JSON object")
     uri = body.get("uri")
     if not isinstance(uri, str):
         raise ValueError("uri must be a string")
-    stream = validate({"kind": "stream", "uri": uri, "loop": body.get("loop", False)})
-    return clean_name(body.get("name")), stream["uri"], stream["loop"]
+    kind = body.get("kind", "stream")
+    if kind not in PRESET_KINDS:
+        raise ValueError("kind must be stream or youtube")
+    source = validate({"kind": kind, "uri": uri, "url": uri, "loop": body.get("loop", False)})
+    return clean_name(body.get("name")), kind, source.get("uri") or source["url"], source["loop"]
 
 
 def save_source(source):
@@ -239,8 +280,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"images": names})
         if path.startswith("/api/images/"):
             name = unquote(path.removeprefix("/api/images/"))
-            if not NAME_RE.match(name) or Path(name).suffix.lower() not in IMAGE_EXT:
-                return self._error(HTTPStatus.BAD_REQUEST, "name must be letters, digits, ._- and end in .jpg, .jpeg or .png")
+            suffix = Path(name).suffix.lower()
+            if not NAME_RE.match(name) or suffix not in IMAGE_EXT | VIDEO_EXT:
+                return self._error(HTTPStatus.BAD_REQUEST, "name must end in .jpg, .jpeg, .png or .mp4")
             if method == "PUT":
                 try:
                     data = self._body(MAX_UPLOAD)
@@ -259,8 +301,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise
                 return self._json({"name": name}, HTTPStatus.CREATED)
             if method == "DELETE":
-                if player.status()["source"] == {"kind": "image", "name": name}:
-                    return self._error(HTTPStatus.CONFLICT, "image is on screen")
+                shown = player.status()["source"]
+                if shown["kind"] in ("image", "video") and shown["name"] == name:
+                    return self._error(HTTPStatus.CONFLICT, "media is on screen")
                 (IMAGES / name).unlink(missing_ok=True)
                 return self._send(HTTPStatus.NO_CONTENT)
         return self._error(HTTPStatus.NOT_FOUND, "not found")
@@ -353,5 +396,6 @@ if __name__ == "__main__":
         save_audio,
         audio_output_description(),
         resolve_audio,
+        lambda source: source["kind"] == "youtube",
     )
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

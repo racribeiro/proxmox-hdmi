@@ -1,12 +1,13 @@
 # proxmox-hdmi-player
 
-Shows a stream or an image on the physical HDMI/DP output of an x86 Proxmox VE server, chosen from a web page that also shows a preview of what is on screen. A port of thor-hdmi-player.
+Shows network streams, YouTube videos, uploaded videos, and images on the physical HDMI/DP output of an x86 Proxmox VE server, chosen from a web page that also shows a preview of what is on screen. A port of thor-hdmi-player.
 
 - Streams (rtsp, rtspt for RTSP over TCP, rtsps, http(s), udp, srt, rtmp) are decoded by `uridecodebin`, which picks a hardware decoder when one works (VA-API `va*dec` on Intel and AMD, NVDEC `nv*dec` on NVIDIA) and the libav software decoder otherwise, then converted and scaled to the output resolution (1920x1080 by default).
-- Loop: a stream can be marked "Loop" (`"loop": true` in `POST /api/source` and in saved streams); at end of stream, e.g. a recording served over http(s), the source seeks back to the start, or is rebuilt at once if it cannot seek, without waiting or counting a restart. A source that ends again within 1 s takes the normal retry path.
-- Images (JPEG, PNG) are uploaded through the page and letterboxed to the output resolution.
-- Saved streams: the page keeps a list of named stream addresses (up to 100, unique names) that can be added, edited, deleted and played with one click. The list is shared by every browser and kept in `./data/streams.json`; it is served by `GET/POST /api/streams` and `PUT/DELETE /api/streams/<id>`.
-- Audio: the sound of a stream plays on an ALSA device, normally the HDMI/DP audio of the same output, see [Audio](#audio). Video-only media works as well and still reaches its end (which the loop needs).
+- YouTube links (`{"kind": "youtube", "url": "https://…"}`) are resolved by yt-dlp into separate video and audio tracks (MP4 video and M4A audio up to 360p, or one combined track) and streamed directly through the player, see [YouTube](#youtube).
+- Loop: a stream, a YouTube video or an uploaded MP4 can be marked "Loop" (`"loop": true` in `POST /api/source` and in saved streams; uploaded MP4s loop when shown from the page); at end of stream, e.g. a recording served over http(s), the source seeks back to the start, or is rebuilt at once if it cannot seek, without waiting or counting a restart. A source that ends again within 1 s takes the normal retry path.
+- Images (JPEG, PNG) and videos (MP4) are uploaded through the page; images are letterboxed to the output resolution, videos play with their sound.
+- Saved streams: the page keeps a list of named stream addresses and YouTube links (up to 100, unique names) that can be added, edited, deleted and played with one click. The list is shared by every browser and kept in `./data/streams.json`; it is served by `GET/POST /api/streams` and `PUT/DELETE /api/streams/<id>` (`{"name", "kind": "stream"|"youtube", "uri", "loop"}`; `kind` defaults to `stream`).
+- Audio: the sound of a stream, YouTube video or MP4 plays on an ALSA device, normally the HDMI/DP audio of the same output, see [Audio](#audio). Video-only media works as well and still reaches its end (which the loop needs).
 - Output goes to the display through DRM/KMS (`kmssink`); "Blank the screen" shows black. The player opens the display once and keeps it open; a source switch only replaces the pipeline feeding it (through `intervideosink`/`intervideosrc`).
 - The preview is the same frames, scaled to 640 pixels wide at 2 fps.
 - The page asks once for the token in `player.env` and keeps it in the browser's local storage.
@@ -14,10 +15,10 @@ Shows a stream or an image on the physical HDMI/DP output of an x86 Proxmox VE s
 ## Target and assumptions
 
 - Proxmox VE 8/9 (Debian, x86_64) with a monitor on the host's physical output, which normally shows the text console (fbcon). The player takes the display over through DRM/KMS while it runs; the console is back when it stops.
-- Intel iGPU (i915/xe) is the first-class path: decode through VA-API (`intel-media-va-driver`). AMD (amdgpu) works the same through `mesa-va-drivers`. Without a working VA-API driver, streams are decoded in software. NVIDIA is an optional, untested profile, see below.
+- Intel iGPU (i915/xe) is the first-class path: Broadwell and newer, including current Core i9 Xe-class iGPUs, use VA-API through `intel-media-va-driver` (iHD), which libva picks on its own; leave `LIBVA_DRIVER_NAME` unset. Haswell and older need the legacy `i965-va-driver-shaders` package (in the image) and `LIBVA_DRIVER_NAME=i965`. Lunar Lake and newer run on the `xe` kernel driver, so `PLAYER_KMS_DRIVER` is `xe` there, not `i915`. AMD (amdgpu) works the same through `mesa-va-drivers`. Without a working VA-API driver, streams are decoded in software. NVIDIA is an optional, untested profile, see below.
 - Recommended deployment: Docker inside a Proxmox LXC container with the GPU device nodes passed through (Proxmox discourages Docker on the host).
 - The monitor must support the chosen resolution; `kmssink` does not rescale to another mode.
-- Nothing here has run on Proxmox hardware yet, see [docs/open-points.md](docs/open-points.md).
+- The first local Proxmox VE 9.1 deployment ran in unprivileged CT 112 on Intel Haswell/i915 (before the current audio design): KMS, VA-API, the physical screen, HDMI audio and direct YouTube streaming were confirmed there. The current target is a host with a recent Core i9 iGPU, where nothing has run yet, see [docs/open-points.md](docs/open-points.md).
 
 ## Proxmox side (to be confirmed on the target host)
 
@@ -61,12 +62,13 @@ Settings go in `player.env` (see `player.env.example`; `make generate-token` kee
 
 - `VIDEO_GID` and `RENDER_GID` (defaults 44 and 992): the group ids of the device nodes as seen inside the container, added to the container process.
 - `PLAYER_KMS_DRIVER` and `PLAYER_KMS_BUS_ID`: optional, passed to `kmssink` only when set. With neither, the first KMS device is used. `PLAYER_KMS_DRIVER=i915` selects the Intel card whatever its `cardN` number; add `PLAYER_KMS_BUS_ID=pci:0000:00:02.0` to pin one GPU when the host has several.
-- `PLAYER_WIDTH` and `PLAYER_HEIGHT` (default 1920x1080).
+- Output resolution: when `/host-drm/status` reads `connected` and `/host-drm/mode` holds a size such as `3840x2160` (compose mounts the host's `/mnt/host-hdmi` there; the host has to write those files), or a `/sys/class/drm/card*-*/mode` file exists, that size is used. Otherwise `PLAYER_WIDTH` and `PLAYER_HEIGHT` apply (default 1920x1080). Stock kernels only expose `modes` (the list), not `mode`, in sysfs. A 4K output works the same way, at the cost of converting and scaling every frame to 3840x2160 on the CPU.
 - `PLAYER_KMS_SKIP_VSYNC=1`: only for drivers that never deliver page-flip events (nvidia-drm); off on i915 and amdgpu.
 - `PLAYER_AUDIO`, `AUDIO_GID`, `PLAYER_AUDIO_DEVICE`, `PLAYER_AV_OFFSET_MS`: see [Audio](#audio).
+- `LIBVA_DRIVER_NAME=i965`: only for Haswell and older Intel GPUs.
 - `GST_PLUGIN_FEATURE_RANK`: forces a decoder, for example `vah264dec:NONE,vah265dec:NONE` for software decoding, or `avdec_h264:MAX` to prefer libav.
 
-Uploaded images and the last chosen source are kept in `./data`.
+Uploaded JPG, PNG, and MP4 files (up to 100 MB each) and the last chosen source are kept in `./data`.
 
 ## Audio
 
@@ -83,7 +85,18 @@ Proxmox side: the HDMI audio PCMs are on the same GPU (or on the motherboard cod
 pct set <vmid> -dev2 /dev/snd/controlC0,gid=29 -dev3 /dev/snd/pcmC0D3p,gid=29 -dev4 /dev/snd/pcmC0D7p,gid=29
 ```
 
+The first deployment (CT 112) used card 1, device 3 (the `hw:HDMI,3` device), with the entries `-devN /dev/snd/controlC1,gid=29 -devN /dev/snd/hwC1D0,gid=29 -devN /dev/snd/pcmC1D3p,gid=29`; `compose.audio.yaml` passes whatever `/dev/snd` holds in the container, so no node list is needed there, and `auto` finds that device by name (or set `PLAYER_AUDIO_DEVICE=hw:HDMI,3`). Card numbers can change after a kernel or BIOS update; check `aplay -l` again if sound stops.
+
 `AUDIO_GID` in `player.env` must match that `gid`. With older PVE, use `lxc.cgroup2.devices.allow: c 116:* rwm` and `lxc.mount.entry: /dev/snd dev/snd none bind,optional,create=dir` in `/etc/pve/lxc/<vmid>.conf` instead. HDMI audio only works while the card is not used by the host's own sound server (PipeWire/PulseAudio hold it open on a desktop, so a headless host is simplest).
+
+## YouTube
+
+Paste an HTTPS YouTube watch, short, live or `youtu.be` link in the YouTube panel (or save it as a preset) to play it on HDMI. Only `youtube.com`, `www.`/`m.`/`music.youtube.com` and `youtu.be` links are accepted.
+
+- The player runs `yt-dlp -g` (pinned in the image, checked against its release checksum) to get the direct media addresses, then streams them without downloading the whole video: MP4 video up to 360p and M4A audio as two decoders feeding the same video and audio branches as a stream, or one combined track. Every address yt-dlp prints must be a plain `https://` URL; anything else is refused before it reaches the pipeline.
+- The lookup runs on a helper thread, not on the request or on the thread that drives the pipelines, and is stopped after 45 seconds. Meanwhile the page shows "looking up the media address" and other sources can be chosen; a lookup that ends after another source was chosen is dropped.
+- The addresses expire after some hours, so every retry and every rebuild looks the link up again; a loop that seeks back to the start keeps them. A failed lookup is retried every 5 seconds like a stream that cannot start.
+- The container needs internet access. YouTube changes its delivery often: when lookups start failing, bump the yt-dlp version and its SHA-256 (from the release's `SHA2-256SUMS`) in the `Dockerfile` and run `make start`.
 
 ## NVIDIA (optional, untested)
 

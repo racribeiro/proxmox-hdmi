@@ -143,7 +143,7 @@ class ResolveTest(unittest.TestCase):
 
 class CleanDeviceTest(unittest.TestCase):
     def test_accepts_auto_none_and_plain_hw_names(self):
-        for value in ["auto", "none", "hw:CARD=PCH,DEV=3", "hw:0,3", "plughw:CARD=NVidia,DEV=7", "hw:CARD=PCH,3"]:
+        for value in ["auto", "none", "hw:CARD=PCH,DEV=3", "hw:0,3", "plughw:CARD=NVidia,DEV=7", "hw:CARD=PCH,3", "hw:HDMI,3"]:
             self.assertEqual(ad.clean_device(value), value)
 
     def test_rejects_names_that_alsa_would_treat_as_a_plugin_or_a_pipeline(self):

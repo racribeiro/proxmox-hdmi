@@ -1,5 +1,9 @@
+import youtube
+
 CHANNEL = "hdmi"
 PREVIEW_WIDTH = 640
+# The uridecodebin names in a source description; the engine links each one's pads.
+DECODERS = ("d", "a")
 
 SINK = f"intervideosink channel={CHANNEL}"
 # Fixed, so the output pipeline never renegotiates when the source's audio changes.
@@ -33,26 +37,37 @@ def display_description(preview_dir, width=1920, height=1080, driver=None, bus_i
     )
 
 
+def _branches(width, height, av_offset_ms):
+    video_sink, audio_sink = SINK, f"interaudiosink channel={CHANNEL} async=false"
+    if av_offset_ms > 0:
+        video_sink += f" ts-offset={av_offset_ms * 1_000_000}"
+    elif av_offset_ms < 0:
+        audio_sink += f" ts-offset={-av_offset_ms * 1_000_000}"
+    return {
+        "video": f"videoconvert ! videoscale ! video/x-raw,format=BGRx,width={width},height={height} ! {video_sink}",
+        "audio": f"audioconvert ! audioresample ! {AUDIO_CAPS} ! {audio_sink}",
+        "discard": "fakesink sync=false async=false",
+    }
+
+
 # Callers must pass values through server.validate first: Gst.parse_launch reads the same
 # syntax as gst-launch, so an unvalidated URI or file name could add elements.
 # uridecodebin picks a VA-API decoder (va*dec) when the driver works and libav otherwise;
 # videoconvert maps VA frames to system memory, so the same description runs either way.
-# A stream returns its decode branches apart: the engine links each one when uridecodebin
-# exposes the matching pad, so a stream without audio (or without video) still ends cleanly.
-# A positive av_offset_ms delays the video, a negative one the audio.
-def source_description(source, images_dir, width=1920, height=1080, av_offset_ms=0):
+# A decoded source returns its decode branches apart: the engine links each one when a
+# uridecodebin exposes the matching pad, so media without audio (or without video) still ends
+# cleanly. A positive av_offset_ms delays the video, a negative one the audio.
+# A YouTube link is resolved here by yt-dlp, which is slow: the engine calls this off its worker.
+def source_description(source, images_dir, width=1920, height=1080, av_offset_ms=0, resolve_youtube=youtube.media_uris):
     kind = source["kind"]
     if kind == "stream":
-        video_sink, audio_sink = SINK, f"interaudiosink channel={CHANNEL} async=false"
-        if av_offset_ms > 0:
-            video_sink += f" ts-offset={av_offset_ms * 1_000_000}"
-        elif av_offset_ms < 0:
-            audio_sink += f" ts-offset={-av_offset_ms * 1_000_000}"
-        return f"uridecodebin name=d uri={source['uri']}", {
-            "video": f"videoconvert ! videoscale ! video/x-raw,format=BGRx,width={width},height={height} ! {video_sink}",
-            "audio": f"audioconvert ! audioresample ! {AUDIO_CAPS} ! {audio_sink}",
-            "discard": "fakesink sync=false async=false",
-        }
+        return f"uridecodebin name=d uri={source['uri']}", _branches(width, height, av_offset_ms)
+    if kind == "video":
+        return f"uridecodebin name=d uri={(images_dir / source['name']).as_uri()}", _branches(width, height, av_offset_ms)
+    if kind == "youtube":
+        uris = resolve_youtube(source["url"])
+        desc = " ".join(f"uridecodebin name={name} uri={uri}" for name, uri in zip(DECODERS, uris))
+        return desc, _branches(width, height, av_offset_ms)
     if kind == "image":
         return (
             f"filesrc location={images_dir / source['name']} ! decodebin ! imagefreeze is-live=true "

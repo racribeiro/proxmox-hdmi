@@ -45,6 +45,8 @@ class FakePipe:
         self.seekable = True
         self.seeks = []
         self.elements = {"d": FakeElement(), "out": FakeElement()}
+        if "name=a " in desc:
+            self.elements["a"] = FakeElement()
         self.added = []
         self.removed = []
         self.states = []
@@ -59,7 +61,7 @@ class FakePipe:
         return FakePipe.created[-1]
 
     def get_by_name(self, name):
-        return self.elements[name]
+        return self.elements.get(name)
 
     def add(self, element):
         self.added.append(element)
@@ -180,7 +182,7 @@ def running_after_a_pause(player):
     return player.status()["running"]
 
 
-class PlayerTest(unittest.TestCase):
+class PlayerHarness(unittest.TestCase):
     def setUp(self):
         self.pipes = []
 
@@ -208,11 +210,11 @@ class PlayerTest(unittest.TestCase):
         self.saved_audio = []
         self.audio_start_fails = False
 
-    def player(self, save=lambda source: None, source=None, audio="none", resolve=lambda choice: choice, retry=60):
+    def player(self, save=lambda source: None, source=None, audio="none", resolve=lambda choice: choice, retry=60,
+               describe=lambda source: (source["kind"], source.get("branches")), slow=lambda source: False):
         player = engine.Player(
-            source or {"kind": "a"}, save, "display", lambda: None,
-            lambda source: (source["kind"], source.get("branches")), retry,
-            audio, self.saved_audio.append, "audio-out", resolve,
+            source or {"kind": "a"}, save, "display", lambda: None, describe, retry,
+            audio, self.saved_audio.append, "audio-out", resolve, slow,
         )
         # Runs before the Gst patches are undone, so the worker never sees the unpatched fakes.
         self.addCleanup(self.close, player)
@@ -235,6 +237,8 @@ class PlayerTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: player.status()["running"]))
         return player, source
 
+
+class PlayerTest(PlayerHarness):
     def test_running_waits_for_the_source_pipeline_to_reach_playing(self):
         player = self.player()
         pipes = self.pipes

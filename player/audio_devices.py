@@ -6,7 +6,8 @@ AUTO = "auto"
 NONE = "none"
 # The device string reaches alsasink, and ALSA PCM names such as file:'/x' would write files
 # as root, so only plain hw: and plughw: names pass.
-DEVICE_RE = re.compile(r"(plug)?hw:(CARD=[A-Za-z0-9_]{1,32}|[0-9]{1,2}),(DEV=)?[0-9]{1,2}")
+# The bare card id form (hw:HDMI,3) is what earlier versions of this player documented.
+DEVICE_RE = re.compile(r"(plug)?hw:(CARD=)?[A-Za-z0-9_]{1,32},(DEV=)?[0-9]{1,2}")
 MAX_DEVICE = 64
 TIMEOUT_SECONDS = 2
 NO_DEVICES = "no ALSA playback devices: is /dev/snd passed into the container?"

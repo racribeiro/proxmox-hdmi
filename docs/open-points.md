@@ -4,8 +4,8 @@ Known issues and follow-ups, most important first within each group. Remove an e
 
 ## Not yet verified
 
-- **Not tested on real Proxmox hardware.** Only the unit tests and the pipelines with `fakesink` in place of `kmssink` have run (on a VM without a GPU). VA-API decode, `kmssink` on i915, taking the display from fbcon and returning it are all unconfirmed.
-- **Proxmox container steps are unconfirmed.** The `pct set` device entries, group ids and `nesting=1` in the README come from other containers on the host, not from running this player.
+- **Nothing has run on the Core i9 target yet.** The Haswell deployment (CT 112) confirmed KMS, VA-API, the screen and HDMI audio with the earlier in-pipeline audio. On the i9 host check: `vainfo` picks iHD without `LIBVA_DRIVER_NAME` and lists H.264/HEVC/AV1 decode (Ubuntu 24.04 ships intel-media-driver 24.1, which may predate Lunar/Arrow Lake support); the kernel driver is `i915` or `xe` (`PLAYER_KMS_DRIVER`); `kmssink` at 3840x2160 and the CPU cost of converting every frame at that size; that `auto` finds the HDMI PCM (card 1, device 3 on the first host) and that `hw:` accepts S16LE/48 kHz.
+- **YouTube extractor coverage is limited.** A public Blender Foundation video was verified over the direct streaming path at up to 360p, with audio played inside the source pipeline; the current two-decoder pipeline feeding the shared audio output has only run on local files in the container. Private, age-restricted, live and member-only videos have not been checked. fbcon restoration after stopping is also unconfirmed.
 - **NVIDIA profile is untested.** `compose.nvidia.yaml`, NVDEC decoder selection and `kmssink` on nvidia-drm have never run; the NVIDIA device nodes in a container are only described, not tested.
 - **Display ownership.** A display manager on the host (`gdm`) or another container holding the same card keeps DRM master, so `kmssink` cannot start. The player only logs the error and retries every `RETRY_SECONDS`.
 - **Display rebuild after an error is untested on hardware.** A recoverable display error should rebuild the display pipeline after `RETRY_SECONDS`.
@@ -41,9 +41,14 @@ Known issues and follow-ups, most important first within each group. Remove an e
 - **No AC3/DTS passthrough and no volume control.** Audio is decoded and played as 48 kHz stereo PCM at full level.
 - **`auto` audio is not re-resolved on hotplug.** The HDMI device is picked when the audio pipeline is built (start, device change, retry after an error); plugging a monitor later needs the choice made again or a restart.
 - **25 fps streams repeat about one frame in six.** The display pipeline runs at a fixed 30 fps. Matching the stream's rate needs a decision on how to handle different rates.
-- **Streams are stretched, not letterboxed, to the output size.** A stream whose aspect ratio differs from the monitor's is distorted; images are letterboxed.
+- **Streams, YouTube videos and uploaded MP4s are stretched to the output size.** A source whose aspect ratio differs from the monitor's is distorted; images are letterboxed.
 - **A resolution the monitor does not support is not detected.** `PLAYER_WIDTH`/`PLAYER_HEIGHT` are passed to the caps as given.
+- **The output resolution is only detected from a `mode` file.** `server.display_size` reads `/host-drm/mode` (the host's `/mnt/host-hdmi`) or `/sys/class/drm/card*-*/mode`, but stock kernels only expose `modes` in sysfs, so without a host-written file `PLAYER_WIDTH`/`PLAYER_HEIGHT` apply. A detected size also wins over those settings, so a 4K monitor cannot be driven at 1080p to save CPU while the file is there.
+- **YouTube is capped at 360p and `ext=mp4` does not mean H.264.** The format `bestvideo[ext=mp4][height<=360]+bestaudio[ext=m4a]` can pick AV1 in MP4; whether it decodes in hardware depends on the GPU. Raising the cap or preferring `vcodec^=avc1` is a decision for the target monitor.
+- **A failing YouTube lookup is retried every 5 seconds without backoff.** Each retry runs yt-dlp again (up to 45 s), which may get the host rate-limited by YouTube.
+- **HTTP buffering is not handled.** `uridecodebin` posts buffering messages for http(s) sources, including YouTube's two tracks; the pipeline is not paused while it refills, so a slow network shows as stutter rather than a pause.
 
 ## Deployment
 
 - **The player host needs git pull access to the repo.** `make update` runs `git pull --ff-only` and `make deploy` runs it over ssh, so both fail on a host with no credentials for the repository. Add a read-only deploy key on the host, or use agent forwarding (`ssh -A`).
+- **yt-dlp goes stale.** It is pinned in the `Dockerfile` with its checksum; YouTube changes break older releases, so lookups fail until the pin is bumped. Recent yt-dlp releases may also want a JavaScript runtime for some YouTube formats; none is installed.

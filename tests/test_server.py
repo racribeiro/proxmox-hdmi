@@ -284,7 +284,7 @@ class StreamsApiTest(ApiTestCase):
         preset = self.create()
         status, body = self.call("PUT", f"/api/streams/{preset['id']}", {"name": "Door", "uri": "srt://h:9000"})
         self.assertEqual(
-            (status, body), (200, {"id": preset["id"], "name": "Door", "uri": "srt://h:9000", "loop": False})
+            (status, body), (200, {"id": preset["id"], "name": "Door", "kind": "stream", "uri": "srt://h:9000", "loop": False})
         )
         self.assertEqual(self.call("GET", "/api/streams")[1]["streams"], [body])
 
@@ -306,7 +306,7 @@ class StreamsApiTest(ApiTestCase):
         self.file.write_text(json.dumps([{"id": "0123abcd", "name": "a", "uri": "rtsp://h/a"}]))
         self.assertEqual(
             self.call("GET", "/api/streams")[1],
-            {"streams": [{"id": "0123abcd", "name": "a", "uri": "rtsp://h/a", "loop": False}]},
+            {"streams": [{"id": "0123abcd", "name": "a", "kind": "stream", "uri": "rtsp://h/a", "loop": False}]},
         )
 
     def test_delete_removes_the_preset(self):
@@ -369,7 +369,7 @@ class StreamsApiTest(ApiTestCase):
         self.assertEqual(self.file.with_name("streams.json.bad").read_text(), "{not json")
 
     def test_entries_without_string_fields_are_dropped(self):
-        good = {"id": "0123abcd", "name": "a", "uri": "rtsp://h/a", "loop": False}
+        good = {"id": "0123abcd", "name": "a", "kind": "stream", "uri": "rtsp://h/a", "loop": False}
         self.file.write_text(json.dumps([good, {"id": 1, "name": "b", "uri": "x"}, "x", {"id": "ffffffff"}]))
         self.assertEqual(self.call("GET", "/api/streams")[1], {"streams": [good]})
 

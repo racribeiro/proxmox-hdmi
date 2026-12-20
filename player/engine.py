@@ -12,7 +12,7 @@ from gi.repository import GLib, Gst  # noqa: E402
 
 from audio_devices import NONE  # noqa: E402
 from looping import eos_action, error_action  # noqa: E402
-from pipelines import branch_for  # noqa: E402
+from pipelines import DECODERS, branch_for  # noqa: E402
 
 Gst.init(None)
 
@@ -26,12 +26,14 @@ class Player:
     One worker thread owns every pipeline; set() only records the wanted source and wakes it,
     so a change that lands while a pipeline is being built is picked up on the next pass.
     describe(source) returns (description, branches); branches (or None) are linked by
-    _on_pad_added as uridecodebin exposes its pads.
+    _on_pad_added as uridecodebin exposes its pads. When slow_describe(source) is true (a link
+    yt-dlp must resolve), describe runs on a helper thread and its result comes back as an event,
+    so the worker keeps serving the display, the audio and source changes meanwhile.
     """
 
     def __init__(
         self, source, save, display_desc, before_display, describe, retry_seconds,
-        audio_choice, save_audio, audio_desc, resolve_audio,
+        audio_choice, save_audio, audio_desc, resolve_audio, slow_describe,
     ):
         self.lock = threading.Lock()
         self.save_lock = threading.Lock()
@@ -42,6 +44,7 @@ class Player:
         self.display_desc = display_desc
         self.before_display = before_display
         self.describe = describe
+        self.slow_describe = slow_describe
         self.retry_seconds = retry_seconds
         self.log = deque(maxlen=15)
         self.started = None
@@ -141,7 +144,12 @@ class Player:
             lone, pipe = pipe, Gst.Pipeline.new(None)
             pipe.add(lone)
         if branches:
-            pipe.get_by_name("d").connect("pad-added", self._on_pad_added, pipe, branches, set(), threading.Lock())
+            # One set for every decoder: YouTube's separate video and audio tracks fill one branch each.
+            linked, linked_lock = set(), threading.Lock()
+            for name in DECODERS:
+                decoder = pipe.get_by_name(name)
+                if decoder is not None:
+                    decoder.connect("pad-added", self._on_pad_added, pipe, branches, linked, linked_lock)
         if device:
             pipe.get_by_name("out").set_property("device", device)
         pipe.get_bus().set_sync_handler(self._watch(role, pipe), None)
@@ -217,9 +225,10 @@ class Player:
             os._exit(1)
 
     def _run(self):
-        display = src = built = audio = audio_built = None
+        display = src = built = audio = audio_built = pending = None
         display_retry = src_retry = src_started = audio_retry = 0.0
         src_seeked = None
+        attempt = 0
         while True:
             with self.lock:
                 if self.closed:
@@ -234,23 +243,27 @@ class Player:
                     self.display_up = display is not None
             with self.lock:
                 want = (self.source, self.generation)
-            if want != built or (src is None and now >= src_retry):
+            if want != built or (src is None and pending is None and now >= src_retry):
                 self._stop(src)
+                src = pending = None
                 if want != built:
                     with self.lock:
                         self.log.clear()
                 built = want
-                desc, branches = self.describe(want[0])
-                src = self._start("source", desc, branches)
-                src_started = time.monotonic()
-                src_seeked = None
                 with self.lock:
                     self.source_up = False
                     self.started = None
-                    if src is None and want[1] == self.generation:
-                        self.restarts += 1
-                if src is None:
-                    src_retry = now + self.retry_seconds
+                # Every build describes afresh: resolved YouTube media URLs expire after some hours.
+                if self.slow_describe(want[0]):
+                    attempt += 1
+                    pending = attempt
+                    self._note("source: looking up the media address")
+                    threading.Thread(target=self._describe_later, args=(want[0], attempt), daemon=True).start()
+                else:
+                    src = self._start_source(want, self._describe(want[0]))
+                    src_started, src_seeked = time.monotonic(), None
+                    if src is None:
+                        src_retry = now + self.retry_seconds
 
             with self.lock:
                 want_audio = (self.audio_choice, self.audio_generation)
@@ -265,7 +278,9 @@ class Player:
                     failed = self.audio_state == "error"
                 audio_retry = now + self.retry_seconds if failed else 0.0
 
-            waits = [t - now for t, pipe in ((display_retry, display), (src_retry, src)) if pipe is None]
+            waits = [display_retry - now] if display is None else []
+            if src is None and pending is None:
+                waits.append(src_retry - now)
             if audio is None and audio_retry:
                 waits.append(audio_retry - now)
             try:
@@ -276,6 +291,14 @@ class Player:
                 continue
             role, pipe, kind = event
             now = time.monotonic()
+            if role == "describe":
+                if pipe == pending:
+                    pending = None
+                    src = self._start_source(built, kind)
+                    src_started, src_seeked = now, None
+                    if src is None:
+                        src_retry = now + self.retry_seconds
+                continue
             looping = role == "source" and pipe is src and built[0].get("loop", False)
             if kind == "eos" and not looping:
                 self._note(f"{role}: end of stream")
@@ -325,6 +348,29 @@ class Player:
                 src_retry = now + (self.retry_seconds if action == "retry" else 0)
         for pipe in (audio, src, display):
             self._stop(pipe)
+
+    # A source that cannot be described (yt-dlp failed, or returned something unsafe) is retried
+    # like one that cannot start.
+    def _describe(self, source):
+        try:
+            return self.describe(source)
+        except Exception as exc:
+            return exc
+
+    def _describe_later(self, source, attempt):
+        self.events.put(("describe", attempt, self._describe(source)))
+
+    def _start_source(self, want, described):
+        if isinstance(described, Exception):
+            self._note(f"source: {described}")
+            pipe = None
+        else:
+            pipe = self._start("source", *described)
+        if pipe is None:
+            with self.lock:
+                if want[1] == self.generation:
+                    self.restarts += 1
+        return pipe
 
     def _rewind(self, pipe):
         self._note("source: end of stream, looping")

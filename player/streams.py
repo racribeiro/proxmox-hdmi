@@ -6,6 +6,7 @@ import threading
 
 MAX_PRESETS = 100
 MAX_NAME = 60
+PRESET_KINDS = ("stream", "youtube")
 
 
 def clean_name(value):
@@ -56,8 +57,9 @@ class StreamStore:
             os.replace(self.path, bad)
             logging.error("%s is not a list of saved streams; moved to %s", self.path, bad)
             return []
+        # Presets saved before YouTube support have no kind and are streams.
         return [
-            {**p, "loop": p.get("loop") is True}
+            {**p, "kind": p.get("kind") if p.get("kind") in PRESET_KINDS else "stream", "loop": p.get("loop") is True}
             for p in items
             if isinstance(p, dict) and all(isinstance(p.get(k), str) for k in ("id", "name", "uri"))
         ]
@@ -74,7 +76,7 @@ class StreamStore:
         with self._lock:
             return self._load()
 
-    def create(self, name, uri, loop):
+    def create(self, name, kind, uri, loop):
         with self._lock:
             items = self._load()
             if len(items) >= MAX_PRESETS:
@@ -84,18 +86,18 @@ class StreamStore:
             preset_id = secrets.token_hex(4)
             while preset_id in ids:
                 preset_id = secrets.token_hex(4)
-            preset = {"id": preset_id, "name": name, "uri": uri, "loop": loop}
+            preset = {"id": preset_id, "name": name, "kind": kind, "uri": uri, "loop": loop}
             self._save(items + [preset])
             return preset
 
-    def update(self, preset_id, name, uri, loop):
+    def update(self, preset_id, name, kind, uri, loop):
         with self._lock:
             items = self._load()
             preset = next((p for p in items if p["id"] == preset_id), None)
             if preset is None:
                 raise KeyError(preset_id)
             self._check_unique(items, name, preset_id)
-            preset.update(name=name, uri=uri, loop=loop)
+            preset.update(name=name, kind=kind, uri=uri, loop=loop)
             self._save(items)
             return preset
 

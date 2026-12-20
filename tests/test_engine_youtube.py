@@ -1,0 +1,102 @@
+import threading
+import unittest
+from unittest import mock
+
+from test_engine import FakeBusMessage, FakeMessage, FakePad, PlayerHarness, looping, wait_for
+
+YOUTUBE = {"kind": "youtube", "url": "https://youtu.be/x"}
+
+
+class SlowDescribeTest(PlayerHarness):
+    def blocked_player(self, source=YOUTUBE, **kwargs):
+        release = threading.Event()
+        calls = []
+
+        def describe(src):
+            calls.append(src)
+            if src["kind"] == "youtube":
+                self.assertTrue(release.wait(5))
+                return f"yt{len(calls)}", None
+            return src["kind"], None
+
+        player = self.player(source=source, describe=describe, slow=lambda src: src["kind"] == "youtube", **kwargs)
+        return player, release, calls
+
+    def test_a_lookup_runs_off_the_worker_which_keeps_serving_the_display_and_audio(self):
+        player, release, _calls = self.blocked_player()
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 1))
+        player.set_audio("hw:CARD=PCH,DEV=3")
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 2))
+        self.assertEqual([p.desc for p in self.pipes], ["display", "audio-out"])
+        self.assertIn("source: looking up the media address", player.status()["log"])
+        release.set()
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 3))
+        self.assertEqual(self.pipes[2].desc, "yt1")
+
+    def test_a_source_chosen_during_a_lookup_wins_over_the_late_result(self):
+        player, release, _calls = self.blocked_player()
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 1))
+        player.set({"kind": "b"})
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 2))
+        release.set()
+        self.assertFalse(wait_for(lambda: len(self.pipes) > 2))
+        self.assertEqual([p.desc for p in self.pipes], ["display", "b"])
+
+    def test_every_retry_and_loop_rebuild_looks_the_media_up_again_but_a_seek_does_not(self):
+        calls = []
+
+        def describe(src):
+            calls.append(src)
+            return f"yt{len(calls)}", None
+
+        with mock.patch.object(looping, "MIN_LOOP_SECONDS", 0):
+            self.player(source={**YOUTUBE, "loop": True}, describe=describe, slow=lambda src: True, retry=0.02)
+            self.assertTrue(wait_for(lambda: len(self.pipes) == 2))
+            self.pipes[1].bus.handler(None, FakeBusMessage("ERROR"), None)
+            self.assertTrue(wait_for(lambda: len(self.pipes) == 3))
+            self.assertEqual(len(calls), 2)
+
+            rebuilt = self.pipes[2]
+            rebuilt.seekable = False
+            rebuilt.bus.handler(None, FakeBusMessage("EOS"), None)
+            self.assertTrue(wait_for(lambda: len(self.pipes) == 4))
+            self.assertEqual(len(calls), 3)
+
+            seeking = self.pipes[3]
+            seeking.bus.handler(None, FakeMessage(seeking, "PLAYING"), None)
+            seeking.bus.handler(None, FakeBusMessage("EOS"), None)
+            self.assertTrue(wait_for(lambda: seeking.seeks))
+        self.assertEqual((len(calls), len(self.pipes)), (3, 4))
+
+    def test_a_failed_lookup_is_logged_counted_and_retried(self):
+        attempts = []
+
+        def describe(src):
+            attempts.append(src)
+            if len(attempts) == 1:
+                raise ValueError("YouTube URL could not be resolved: HTTP Error 429")
+            return "yt", None
+
+        player = self.player(source=YOUTUBE, describe=describe, slow=lambda src: True, retry=0.05)
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 2))
+        self.assertEqual(player.status()["restarts"], 1)
+        self.assertIn("source: YouTube URL could not be resolved: HTTP Error 429", player.status()["log"])
+        self.assertEqual(self.pipes[1].desc, "yt")
+
+    def test_separate_video_and_audio_decoders_share_one_set_of_branches(self):
+        branches = {"video": "V", "audio": "A", "discard": "D"}
+        self.player(source={"kind": "uridecodebin name=d uri=v uridecodebin name=a uri=a", "branches": branches})
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 2))
+        source = self.pipes[1]
+        added = {}
+        for name in ("d", "a"):
+            handler, args = source.elements[name].handlers["pad-added"]
+            added[name] = lambda pad, h=handler, a=args, n=name: h(source.elements[n], pad, *a)
+        added["a"](FakePad("audio/x-raw"))
+        added["d"](FakePad("video/x-raw"))
+        added["d"](FakePad("audio/x-raw"))
+        self.assertEqual([b.desc for b in self.bins], ["A", "V", "D"])
+
+
+if __name__ == "__main__":
+    unittest.main()

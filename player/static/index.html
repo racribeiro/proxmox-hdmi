@@ -23,6 +23,7 @@
   li .grow .muted { display: block; }
   li.playing { background: #2f6fdf22; border-radius: 4px; padding-left: 6px; }
   #stream-name { flex: 0 1 200px; min-width: 140px; }
+  #stream-kind { flex: 0 1 120px; min-width: 100px; }
   .muted { opacity: .7; font-size: 13px; }
   .tag { font-size: 11px; border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; opacity: .8; }
   pre { font-size: 12px; white-space: pre-wrap; max-height: 160px; overflow: auto; margin: 6px 0 0; }
@@ -63,11 +64,23 @@
   </section>
 
   <section>
+    <h2>YouTube</h2>
+    <form class="row" id="youtube-form">
+      <input type="text" id="youtube-url" placeholder="https://www.youtube.com/watch?v=…" required>
+      <label><input type="checkbox" id="youtube-loop"> Loop</label>
+      <button class="primary">Play on HDMI</button>
+      <button type="button" id="save-youtube">Save…</button>
+    </form>
+    <p class="muted">The player streams video and audio directly from YouTube (up to 360p) to the HDMI display. Looking the link up takes a few seconds.</p>
+  </section>
+
+  <section>
     <h2>Saved streams</h2>
     <ul id="streams"></ul>
     <form class="row" id="preset-form">
       <input type="text" id="stream-name" placeholder="Name" maxlength="60" required>
-      <input type="text" id="stream-uri" placeholder="rtsp://…" required>
+      <select id="stream-kind"><option value="stream">Stream</option><option value="youtube">YouTube</option></select>
+      <input type="text" id="stream-uri" placeholder="rtsp://… or a YouTube link" required>
       <label><input type="checkbox" id="stream-loop"> Loop</label>
       <button class="primary" id="preset-save">Save</button>
       <button type="button" id="preset-cancel" hidden>Cancel</button>
@@ -84,9 +97,9 @@
   </section>
 
   <section>
-    <h2>Images</h2>
+    <h2>Images and videos</h2>
     <div class="row">
-      <input type="file" id="file" accept=".jpg,.jpeg,.png">
+      <input type="file" id="file" accept=".jpg,.jpeg,.png,.mp4">
       <button id="upload">Upload</button>
     </div>
     <ul id="images"></ul>
@@ -103,9 +116,24 @@ const KEY = "proxmox-hdmi-player-token";
 const $ = (id) => document.getElementById(id);
 let token = localStorage.getItem(KEY);
 let previewUrl = null;
-let playingUri = null;
-let playingLoop = false;
+let playing = null;
 let editingId = null;
+let refreshTimer = null;
+let previewTimer = null;
+
+function stopPolling() {
+  if (refreshTimer) clearInterval(refreshTimer);
+  if (previewTimer) clearInterval(previewTimer);
+  refreshTimer = previewTimer = null;
+}
+
+function startPolling() {
+  if (refreshTimer) return;
+  refresh();
+  refreshPreview();
+  refreshTimer = setInterval(refresh, 2000);
+  previewTimer = setInterval(refreshPreview, 500);
+}
 
 async function api(path, opts = {}) {
   const res = await fetch(path, { ...opts, headers: { ...(opts.headers || {}), Authorization: `Bearer ${token}` } });
@@ -115,6 +143,7 @@ async function api(path, opts = {}) {
 }
 
 function askToken(message) {
+  stopPolling();
   localStorage.removeItem(KEY);
   token = null;
   $("app").hidden = true;
@@ -126,19 +155,27 @@ function askToken(message) {
 
 async function start() {
   if (!token) return askToken("Enter the player's token. It is kept in this browser.");
-  const res = await fetch("/api/auth", { headers: { Authorization: `Bearer ${token}` } });
+  let res;
+  try {
+    res = await fetch("/api/auth", { headers: { Authorization: `Bearer ${token}` } });
+  } catch {
+    return askToken("Player service is unavailable. Enter the token again when it is ready.");
+  }
   if (res.status !== 204) return askToken("The saved token did not match. Enter it again.");
   $("login").hidden = true;
   $("app").hidden = false;
-  refresh();
+  startPolling();
   loadImages();
   loadStreams();
   loadAudio();
 }
 
 function describe(src) {
-  if (src.kind === "stream") return `Stream ${src.uri}` + (src.loop ? " (looping)" : "");
+  const looping = src.loop ? " (looping)" : "";
+  if (src.kind === "stream") return `Stream ${src.uri}${looping}`;
+  if (src.kind === "youtube") return `YouTube ${src.url}${looping}`;
   if (src.kind === "image") return `Image ${src.name}`;
+  if (src.kind === "video") return `Video ${src.name}${looping}`;
   return "Blank screen";
 }
 
@@ -153,6 +190,7 @@ function audioText(a) {
 let audioEnumError = null;
 
 async function refresh() {
+  if (!token || $("app").hidden) return;
   try {
     const st = await (await api("/api/state")).json();
     $("dot").classList.toggle("on", st.running);
@@ -160,8 +198,7 @@ async function refresh() {
       (st.restarts ? ` · restarted ${st.restarts}×` : "") + ` · audio: ${audioText(st.audio)}`;
     $("audio-status").textContent = audioText(st.audio) + (audioEnumError ? ` · ${audioEnumError}` : "");
     $("log").textContent = st.log.join("\n") || "(none)";
-    playingUri = st.source.kind === "stream" ? st.source.uri : null;
-    playingLoop = st.source.kind === "stream" && st.source.loop === true;
+    playing = presetKey(st.source.kind, st.source.kind === "youtube" ? st.source.url : st.source.uri, st.source.loop === true);
     markPlaying();
   } catch (e) { if (e.message === "unauthorized") return; }
 }
@@ -189,7 +226,13 @@ async function loadImages() {
   const { images } = await (await api("/api/images")).json();
   const ul = $("images");
   ul.replaceChildren();
-  if (!images.length) { ul.innerHTML = '<li class="muted">No images yet.</li>'; return; }
+  if (!images.length) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = "No images or videos yet.";
+    ul.append(li);
+    return;
+  }
   for (const name of images) {
     const li = document.createElement("li");
     const label = document.createElement("span");
@@ -197,7 +240,7 @@ async function loadImages() {
     const show = document.createElement("button");
     show.textContent = "Show";
     show.className = "primary";
-    show.onclick = () => setSource({ kind: "image", name });
+    show.onclick = () => setSource(/\.mp4$/i.test(name) ? { kind: "video", name, loop: true } : { kind: "image", name });
     const del = document.createElement("button");
     del.textContent = "Delete";
     del.onclick = async () => {
@@ -238,8 +281,17 @@ async function loadAudio() {
   catch (e) { if (e.message !== "unauthorized") $("audio-status").textContent = e.message; }
 }
 
+function presetKey(kind, uri, loop) {
+  return JSON.stringify([kind, uri, loop]);
+}
+
+function presetSource(preset) {
+  if (preset.kind === "youtube") return { kind: "youtube", url: preset.uri, loop: preset.loop };
+  return { kind: "stream", uri: preset.uri, loop: preset.loop };
+}
+
 function markPlaying() {
-  for (const li of $("streams").children) li.classList.toggle("playing", li.dataset.uri === playingUri && (li.dataset.loop === "1") === playingLoop);
+  for (const li of $("streams").children) li.classList.toggle("playing", li.dataset.key === playing);
 }
 
 function resetPresetForm() {
@@ -248,12 +300,12 @@ function resetPresetForm() {
   $("preset-cancel").hidden = true;
 }
 
-async function savePreset(name, uri, loop, id = null) {
+async function savePreset(name, kind, uri, loop, id = null) {
   try {
     await api(id ? `/api/streams/${encodeURIComponent(id)}` : "/api/streams", {
       method: id ? "PUT" : "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, uri, loop }),
+      body: JSON.stringify({ name, kind, uri, loop }),
     });
     loadStreams();
     return true;
@@ -279,8 +331,7 @@ async function loadStreams() {
     }
     for (const preset of streams) {
       const li = document.createElement("li");
-      li.dataset.uri = preset.uri;
-      li.dataset.loop = preset.loop ? "1" : "0";
+      li.dataset.key = presetKey(preset.kind, preset.uri, preset.loop);
       const label = document.createElement("div");
       label.className = "grow";
       const name = document.createElement("span");
@@ -288,22 +339,24 @@ async function loadStreams() {
       const uri = document.createElement("span");
       uri.className = "muted";
       uri.textContent = preset.uri;
-      if (preset.loop) {
+      for (const text of [preset.kind === "youtube" ? "YouTube" : null, preset.loop ? "loop" : null]) {
+        if (!text) continue;
         const tag = document.createElement("span");
         tag.className = "tag";
-        tag.textContent = "loop";
+        tag.textContent = text;
         name.append(" ", tag);
       }
       label.append(name, uri);
       const play = document.createElement("button");
       play.textContent = "Play";
       play.className = "primary";
-      play.onclick = () => setSource({ kind: "stream", uri: preset.uri, loop: preset.loop });
+      play.onclick = () => setSource(presetSource(preset));
       const edit = document.createElement("button");
       edit.textContent = "Edit";
       edit.onclick = () => {
         editingId = preset.id;
         $("stream-name").value = preset.name;
+        $("stream-kind").value = preset.kind;
         $("stream-uri").value = preset.uri;
         $("stream-loop").checked = preset.loop;
         $("preset-cancel").hidden = false;
@@ -333,15 +386,18 @@ $("login-form").onsubmit = (ev) => {
   start();
 };
 $("stream-form").onsubmit = (ev) => { ev.preventDefault(); setSource({ kind: "stream", uri: $("uri").value.trim(), loop: $("loop").checked }); };
-$("save-uri").onclick = () => {
-  const uri = $("uri").value.trim();
-  if (!uri) return $("uri").focus();
-  const name = prompt("Name for this stream:");
-  if (name !== null) savePreset(name, uri, $("loop").checked);
-};
+$("youtube-form").onsubmit = (ev) => { ev.preventDefault(); setSource({ kind: "youtube", url: $("youtube-url").value.trim(), loop: $("youtube-loop").checked }); };
+function promptPreset(kind, input, loop) {
+  const uri = $(input).value.trim();
+  if (!uri) return $(input).focus();
+  const name = prompt("Name for this address:");
+  if (name !== null) savePreset(name, kind, uri, $(loop).checked);
+}
+$("save-uri").onclick = () => promptPreset("stream", "uri", "loop");
+$("save-youtube").onclick = () => promptPreset("youtube", "youtube-url", "youtube-loop");
 $("preset-form").onsubmit = async (ev) => {
   ev.preventDefault();
-  if (await savePreset($("stream-name").value, $("stream-uri").value.trim(), $("stream-loop").checked, editingId)) resetPresetForm();
+  if (await savePreset($("stream-name").value, $("stream-kind").value, $("stream-uri").value.trim(), $("stream-loop").checked, editingId)) resetPresetForm();
 };
 $("preset-cancel").onclick = resetPresetForm;
 $("audio-refresh").onclick = loadAudio;
@@ -364,8 +420,6 @@ $("upload").onclick = async () => {
   } catch (e) { if (e.message !== "unauthorized") alert(e.message); }
 };
 
-setInterval(refresh, 2000);
-setInterval(refreshPreview, 500);
 start();
 </script>
 </body>
