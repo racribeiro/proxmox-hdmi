@@ -120,6 +120,23 @@ class EnvTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PLAYER_WIDTH": "1280"}):
             self.assertEqual(server.env_positive_int("PLAYER_WIDTH", "1920"), 1280)
 
+    def test_bind_defaults_to_every_ipv4_interface(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("PLAYER_BIND", None)
+            self.assertEqual(str(server.env_bind_address()), "0.0.0.0")
+
+    def test_bind_accepts_ipv4_and_ipv6_addresses(self):
+        for raw, version in [("192.168.1.5", 4), ("::1", 6)]:
+            with mock.patch.dict(os.environ, {"PLAYER_BIND": raw}):
+                address = server.env_bind_address()
+                self.assertEqual((str(address), address.version), (raw, version))
+
+    def test_bind_rejects_anything_but_an_ip_address(self):
+        for bad in ["localhost", "10.0.0.256", "10.0.0.1:8092", "0.0.0.0/0"]:
+            with mock.patch.dict(os.environ, {"PLAYER_BIND": bad}):
+                with self.assertRaisesRegex(SystemExit, "PLAYER_BIND must be an IPv4 or IPv6 address"):
+                    server.env_bind_address()
+
     def test_kms_names_cannot_add_pipeline_elements(self):
         with mock.patch.dict(os.environ, {"PLAYER_KMS_DRIVER": "i915 ! filesink location=/x"}):
             with self.assertRaisesRegex(SystemExit, "PLAYER_KMS_DRIVER"):

@@ -24,7 +24,7 @@ Known issues and follow-ups, most important first within each group. Remove an e
 
 ## Security
 
-- **Token sent unencrypted on every interface.** The server listens on `0.0.0.0:8092` over plain HTTP with host networking, and the page sends the bearer token about 3 times a second. Make the bind address configurable, put TLS or a reverse proxy in front, or at least state this in the README.
+- **No TLS.** The server speaks plain HTTP and the page sends the bearer token about 3 times a second. `PLAYER_BIND` limits the interfaces it listens on (default `0.0.0.0` with host networking), but the token still travels in clear on the ones it does. Put TLS or a reverse proxy in front.
 - **Container runs as root.** Add a non-root user in the `video` and `render` groups and give it ownership of `./data`.
 
 ## Robustness

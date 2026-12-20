@@ -1,7 +1,9 @@
 import hmac
+import ipaddress
 import json
 import os
 import re
+import socket
 import tempfile
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,6 +32,14 @@ def env_positive_int(name, default):
     if not raw.isascii() or not raw.isdigit() or int(raw) < 1:
         raise SystemExit(f"{name} must be a positive integer, got {raw!r}")
     return int(raw)
+
+
+def env_bind_address():
+    raw = os.environ.get("PLAYER_BIND") or "0.0.0.0"
+    try:
+        return ipaddress.ip_address(raw)
+    except ValueError:
+        raise SystemExit(f"PLAYER_BIND must be an IPv4 or IPv6 address, got {raw!r}") from None
 
 
 def read_connector_size(connector, name):
@@ -430,4 +440,9 @@ if __name__ == "__main__":
         resolve_audio,
         lambda source: source["kind"] == "youtube",
     )
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    bind = env_bind_address()
+
+    class Server(ThreadingHTTPServer):
+        address_family = socket.AF_INET6 if bind.version == 6 else socket.AF_INET
+
+    Server((str(bind), PORT), Handler).serve_forever()
