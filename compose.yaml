@@ -14,7 +14,7 @@ services:
     volumes:
       - ./data:/data
       # Optional: a host directory with the HDMI connector's "status" (connected) and "mode"
-      # (e.g. 3840x2160) files; the player then uses that size instead of PLAYER_WIDTH/HEIGHT.
+      # (e.g. 3840x2160) files; the player then uses that size unless PLAYER_WIDTH/HEIGHT are set.
       # Docker creates an empty directory when it is missing, which changes nothing.
       - /mnt/host-hdmi:/host-drm:ro
     tmpfs:

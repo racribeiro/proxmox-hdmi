@@ -20,6 +20,8 @@ PREVIEW = Path(os.environ.get("PLAYER_PREVIEW", "/run/preview"))
 
 KMS_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 MODE_RE = re.compile(r"^(\d+)x(\d+)$")
+HOST_DRM = Path("/host-drm")
+SYSFS_DRM = Path("/sys/class/drm")
 
 
 def env_positive_int(name, default):
@@ -29,28 +31,33 @@ def env_positive_int(name, default):
     return int(raw)
 
 
+def read_connector_size(connector, name):
+    try:
+        if (connector / "status").read_text().strip() != "connected":
+            return None
+        lines = (connector / name).read_text().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    match = MODE_RE.fullmatch(lines[0].strip()) if lines else None
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
 def display_size():
-    # DRM exposes the active mode on connected connectors. Some containers hide this
-    # sysfs attribute; in that case explicit settings remain the fallback.
-    mode_paths = [Path("/host-drm/mode"), *sorted(Path("/sys/class/drm").glob("card*-*/mode"))]
-    for mode_path in mode_paths:
-        connector = mode_path.parent
-        try:
-            if (connector / "status").read_text().strip() != "connected":
-                continue
-            match = MODE_RE.fullmatch(mode_path.read_text().strip())
-            if match:
-                return int(match.group(1)), int(match.group(2))
-        except OSError:
-            continue
+    # A host-written `mode` file wins; stock kernels only have `modes` (preferred mode first),
+    # used when no `mode` file is found. Containers that hide sysfs detect nothing here.
+    connectors = [HOST_DRM, *sorted(SYSFS_DRM.glob("card*-*"))]
+    for name in ("mode", "modes"):
+        for connector in connectors:
+            size = read_connector_size(connector, name)
+            if size:
+                return size
     return None
 
 
 def display_dimensions():
-    detected = display_size()
-    if detected:
-        return detected
-    return env_positive_int("PLAYER_WIDTH", "1920"), env_positive_int("PLAYER_HEIGHT", "1080")
+    if os.environ.get("PLAYER_WIDTH") or os.environ.get("PLAYER_HEIGHT"):
+        return env_positive_int("PLAYER_WIDTH", "1920"), env_positive_int("PLAYER_HEIGHT", "1080")
+    return display_size() or (1920, 1080)
 
 
 # These values are pasted into the kmssink description that Gst.parse_launch reads.

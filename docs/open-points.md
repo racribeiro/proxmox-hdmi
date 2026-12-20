@@ -43,9 +43,7 @@ Known issues and follow-ups, most important first within each group. Remove an e
 - **25 fps streams repeat about one frame in six.** The display pipeline runs at a fixed 30 fps. Matching the stream's rate needs a decision on how to handle different rates.
 - **Streams, YouTube videos and uploaded MP4s are stretched to the output size.** A source whose aspect ratio differs from the monitor's is distorted; images are letterboxed.
 - **A resolution the monitor does not support is not detected.** `PLAYER_WIDTH`/`PLAYER_HEIGHT` are passed to the caps as given.
-- **The output resolution is only detected from a `mode` file.** `server.display_size` reads `/host-drm/mode` (the host's `/mnt/host-hdmi`) or `/sys/class/drm/card*-*/mode`, but stock kernels only expose `modes` in sysfs, so without a host-written file `PLAYER_WIDTH`/`PLAYER_HEIGHT` apply. A detected size also wins over those settings, so a 4K monitor cannot be driven at 1080p to save CPU while the file is there.
 - **YouTube is capped at 1080p and may still get AV1.** H.264 (`vcodec^=avc1`) is tried first; a video without an H.264 track up to 1080p falls back to any MP4 video, which can be AV1. Whether that decodes in hardware on the i9 iGPU, and the CPU cost of 1080p scaled to a 4K output, are unverified.
-- **A failing YouTube lookup is retried every 5 seconds without backoff.** Each retry runs yt-dlp again (up to 45 s), which may get the host rate-limited by YouTube.
 - **HTTP buffering is not handled.** `uridecodebin` posts buffering messages for http(s) sources, including YouTube's two tracks; the pipeline is not paused while it refills, so a slow network shows as stutter rather than a pause.
 
 ## Deployment

@@ -128,6 +128,60 @@ class EnvTest(unittest.TestCase):
             self.assertEqual(server.env_kms_name("PLAYER_KMS_BUS_ID"), "pci:0000:00:02.0")
 
 
+class DisplaySizeTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for target, path in [("HOST_DRM", self.root / "host"), ("SYSFS_DRM", self.root / "drm")]:
+            patcher = mock.patch.object(server, target, path)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        (self.root / "drm").mkdir()
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("PLAYER_WIDTH", None)
+        os.environ.pop("PLAYER_HEIGHT", None)
+
+    def connector(self, name, status, **files):
+        path = self.root / "drm" / name
+        path.mkdir()
+        (path / "status").write_text(status + "\n")
+        for file, text in files.items():
+            (path / file).write_text(text)
+
+    def test_modes_file_gives_the_preferred_mode_of_a_connected_connector(self):
+        self.connector("card1-HDMI-A-1", "connected", modes="3840x2160\n1920x1080\n")
+        self.assertEqual(server.display_size(), (3840, 2160))
+
+    def test_a_mode_file_that_is_not_text_is_skipped(self):
+        self.connector("card1-HDMI-A-1", "connected", modes="3840x2160\n")
+        (self.root / "drm" / "card1-HDMI-A-1" / "mode").write_bytes(b"\xff\xfe")
+        self.assertEqual(server.display_size(), (3840, 2160))
+
+    def test_mode_file_wins_over_modes_and_disconnected_connectors_are_skipped(self):
+        self.connector("card1-DP-1", "disconnected", modes="1280x720\n")
+        self.connector("card1-HDMI-A-1", "connected", modes="3840x2160\n")
+        self.connector("card1-HDMI-A-2", "connected", mode="2560x1440\n")
+        self.assertEqual(server.display_size(), (2560, 1440))
+        (self.root / "drm" / "card1-HDMI-A-2" / "mode").unlink()
+        self.assertEqual(server.display_size(), (3840, 2160))
+
+    def test_interlaced_or_malformed_first_line_is_ignored(self):
+        self.connector("card1-HDMI-A-1", "connected", modes="1920x1080i\n1920x1080\n")
+        self.assertIsNone(server.display_size())
+
+    def test_explicit_size_wins_over_a_detected_one(self):
+        self.connector("card1-HDMI-A-1", "connected", modes="3840x2160\n")
+        self.assertEqual(server.display_dimensions(), (3840, 2160))
+        with mock.patch.dict(os.environ, {"PLAYER_WIDTH": "1920", "PLAYER_HEIGHT": "1080"}):
+            self.assertEqual(server.display_dimensions(), (1920, 1080))
+
+    def test_nothing_detected_or_set_falls_back_to_1080p(self):
+        self.assertEqual(server.display_dimensions(), (1920, 1080))
+
+
 SOURCES = [{"kind": "off"}, {"kind": "image", "name": "a.png"}, {"kind": "stream", "uri": "rtsp://h/a"}]
 
 
