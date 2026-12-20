@@ -300,6 +300,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
                 except ValueError as exc:
                     return self._error(HTTPStatus.BAD_REQUEST, str(exc))
+                except TimeoutError:
+                    raise
+                except OSError:
+                    return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "upload could not be saved")
                 return self._json({"name": name}, HTTPStatus.CREATED)
             if method == "DELETE":
                 shown = player.status()["source"]

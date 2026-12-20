@@ -543,6 +543,11 @@ class ImagesApiTest(ApiTestCase):
             self.assertEqual(self.call("PUT", "/api/images/a.png", b"x" * 1000)[0], 201)
         self.assertEqual(os.listdir(self.images), ["a.png"])
 
+    def test_an_upload_that_cannot_be_saved_is_500_and_leaves_no_partial_file(self):
+        with mock.patch.object(server.os, "replace", side_effect=OSError("disk full")):
+            self.assertEqual(self.call("PUT", "/api/images/a.png", b"x" * 10), (500, {"error": "upload could not be saved"}))
+        self.assertEqual(os.listdir(self.images), [])
+
     def test_an_upload_shorter_than_its_content_length_is_400_and_leaves_no_partial_file(self):
         with socket.create_connection(("127.0.0.1", self.httpd.server_port), timeout=5) as sock:
             head = f"PUT /api/images/a.png HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {server.TOKEN}\r\nContent-Length: 2000000\r\n\r\n"

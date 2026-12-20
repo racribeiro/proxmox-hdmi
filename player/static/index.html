@@ -153,15 +153,23 @@ function askToken(message) {
   $("token").focus();
 }
 
+function retryStart() {
+  $("app").hidden = true;
+  $("login").hidden = false;
+  $("login-msg").textContent = "Player not reachable, retrying...";
+  setTimeout(start, 3000);
+}
+
 async function start() {
   if (!token) return askToken("Enter the player's token. It is kept in this browser.");
   let res;
   try {
     res = await fetch("/api/auth", { headers: { Authorization: `Bearer ${token}` } });
   } catch {
-    return askToken("Player service is unavailable. Enter the token again when it is ready.");
+    return retryStart();
   }
-  if (res.status !== 204) return askToken("The saved token did not match. Enter it again.");
+  if (res.status === 401 || res.status === 403) return askToken("The saved token did not match. Enter it again.");
+  if (res.status !== 204) return retryStart();
   $("login").hidden = true;
   $("app").hidden = false;
   startPolling();
