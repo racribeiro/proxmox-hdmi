@@ -44,7 +44,12 @@ def _branches(width, height, av_offset_ms):
     elif av_offset_ms < 0:
         audio_sink += f" ts-offset={-av_offset_ms * 1_000_000}"
     return {
-        "video": f"videoconvert ! videoscale ! video/x-raw,format=BGRx,width={width},height={height} ! {video_sink}",
+        # Without a fixed pixel-aspect-ratio videoscale fits any shape by changing the PAR, which
+        # kmssink ignores, so a 4:3 or vertical video would be stretched to the screen.
+        "video": (
+            f"videoconvert ! videoscale add-borders=true "
+            f"! video/x-raw,format=BGRx,width={width},height={height},pixel-aspect-ratio=1/1 ! {video_sink}"
+        ),
         "audio": f"audioconvert ! audioresample ! {AUDIO_CAPS} ! {audio_sink}",
         "discard": "fakesink sync=false async=false",
     }

@@ -241,6 +241,13 @@ class AudioPipelineTest(unittest.TestCase):
         self.assertIn(pipelines.AUDIO_CAPS, branches["audio"])
         self.assertIn("fakesink", branches["discard"])
 
+    def test_video_is_letterboxed_to_square_pixels_not_stretched(self):
+        _, branches = pipelines.source_description(STREAM, server.IMAGES, width=1280, height=720)
+        self.assertIn(
+            "videoscale add-borders=true ! video/x-raw,format=BGRx,width=1280,height=720,pixel-aspect-ratio=1/1 ",
+            branches["video"],
+        )
+
     def test_image_and_off_sources_have_no_branches(self):
         for source in SOURCES[:2]:
             self.assertIsNone(pipelines.source_description(source, server.IMAGES)[1])
