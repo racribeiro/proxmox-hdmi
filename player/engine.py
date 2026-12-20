@@ -11,6 +11,7 @@ gi.require_version("Gst", "1.0")
 from gi.repository import GLib, Gst  # noqa: E402
 
 from audio_devices import NONE  # noqa: E402
+from backoff import retry_delay  # noqa: E402
 from looping import eos_action, error_action  # noqa: E402
 from pipelines import DECODERS, branch_for  # noqa: E402
 
@@ -228,7 +229,8 @@ class Player:
         display = src = built = audio = audio_built = pending = None
         display_retry = src_retry = src_started = audio_retry = 0.0
         src_seeked = None
-        attempt = 0
+        src_slow = False
+        failures = attempt = 0
         while True:
             with self.lock:
                 if self.closed:
@@ -247,6 +249,7 @@ class Player:
                 self._stop(src)
                 src = pending = None
                 if want != built:
+                    failures = 0
                     with self.lock:
                         self.log.clear()
                 built = want
@@ -254,7 +257,8 @@ class Player:
                     self.source_up = False
                     self.started = None
                 # Every build describes afresh: resolved YouTube media URLs expire after some hours.
-                if self.slow_describe(want[0]):
+                src_slow = self.slow_describe(want[0])
+                if src_slow:
                     attempt += 1
                     pending = attempt
                     self._note("source: looking up the media address")
@@ -301,7 +305,8 @@ class Player:
                     src = self._start_source(built, kind)
                     src_started, src_seeked = now, None
                     if src is None:
-                        src_retry = now + self.retry_seconds
+                        failures += 1
+                        src_retry = now + self._source_retry_delay(failures)
                 continue
             looping = role == "source" and pipe is src and built[0].get("loop", False)
             if kind == "eos" and not looping:
@@ -314,6 +319,7 @@ class Player:
                             self.source_up = True
                             self.started = time.time()
                     if first_up:
+                        failures = 0
                         self._note("source: playing")
                 elif pipe is audio:
                     with self.lock:
@@ -352,7 +358,13 @@ class Player:
                     self.started = None
                     if action == "retry" and built[1] == self.generation:
                         self.restarts += 1
-                src_retry = now + (self.retry_seconds if action == "retry" else 0)
+                if action != "retry":
+                    src_retry = now
+                elif src_slow:
+                    failures += 1
+                    src_retry = now + self._source_retry_delay(failures)
+                else:
+                    src_retry = now + self.retry_seconds
         for pipe in (audio, src, display):
             self._stop(pipe)
 
@@ -363,6 +375,12 @@ class Player:
             return self.describe(source)
         except Exception as exc:
             return exc
+
+    # A YouTube lookup runs yt-dlp and may be rate-limited, so its retries back off.
+    def _source_retry_delay(self, failures):
+        delay = retry_delay(self.retry_seconds, failures)
+        self._note(f"source: retrying in {delay:g} s")
+        return delay
 
     def _describe_later(self, source, attempt):
         self.events.put(("describe", attempt, self._describe(source)))

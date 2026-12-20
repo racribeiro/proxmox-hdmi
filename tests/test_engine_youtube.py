@@ -105,6 +105,54 @@ class SlowDescribeTest(PlayerHarness):
         self.assertIn("source: YouTube URL could not be resolved: HTTP Error 429", player.status()["log"])
         self.assertEqual(self.pipes[1].desc, "yt")
 
+    def failing_lookups(self, retry=0.01):
+        def describe(src):
+            raise ValueError("HTTP Error 429")
+
+        return self.player(source=YOUTUBE, describe=describe, slow=lambda src: src["kind"] == "youtube", retry=retry)
+
+    @staticmethod
+    def waits(player):
+        return [line for line in player.status()["log"] if line.startswith("source: retrying in")]
+
+    def test_consecutive_lookup_failures_double_the_wait_before_each_retry(self):
+        player = self.failing_lookups()
+        self.assertTrue(wait_for(lambda: len(self.waits(player)) >= 4))
+        self.assertEqual(self.waits(player)[:4], [f"source: retrying in {s} s" for s in (0.01, 0.02, 0.04, 0.08)])
+
+    def test_the_wait_starts_over_once_the_source_has_played(self):
+        failures = []
+
+        def describe(src):
+            if len(failures) < 2:
+                failures.append(1)
+                raise ValueError("HTTP Error 429")
+            return "yt", None
+
+        player = self.player(source=YOUTUBE, describe=describe, slow=lambda src: True, retry=0.01)
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 2))
+        self.assertEqual(self.waits(player), ["source: retrying in 0.01 s", "source: retrying in 0.02 s"])
+        self.pipes[1].bus.handler(None, FakeMessage(self.pipes[1], "PLAYING"), None)
+        self.assertTrue(wait_for(lambda: player.status()["running"]))
+        self.pipes[1].bus.handler(None, FakeBusMessage("ERROR"), None)
+        self.assertTrue(wait_for(lambda: len(self.waits(player)) == 3))
+        self.assertEqual(self.waits(player)[2], "source: retrying in 0.01 s")
+
+    def test_the_wait_starts_over_when_another_source_is_chosen(self):
+        player = self.failing_lookups()
+        self.assertTrue(wait_for(lambda: len(self.waits(player)) >= 3))
+        player.set({"kind": "youtube", "url": "https://youtu.be/y"})
+        self.assertTrue(wait_for(lambda: self.waits(player)))
+        self.assertEqual(self.waits(player)[0], "source: retrying in 0.01 s")
+
+    def test_a_source_that_is_not_slow_to_describe_keeps_the_fixed_retry_delay(self):
+        def describe(src):
+            raise ValueError("no such stream")
+
+        player = self.player(source={"kind": "a"}, describe=describe, retry=0.01)
+        self.assertTrue(wait_for(lambda: player.status()["restarts"] >= 4))
+        self.assertEqual(self.waits(player), [])
+
     def test_separate_video_and_audio_decoders_share_one_set_of_branches(self):
         branches = {"video": "V", "audio": "A", "discard": "D"}
         self.player(source={"kind": "uridecodebin name=d uri=v uridecodebin name=a uri=a", "branches": branches})
