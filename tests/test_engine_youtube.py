@@ -34,6 +34,13 @@ class SlowDescribeTest(PlayerHarness):
         self.assertTrue(wait_for(lambda: len(self.pipes) == 3))
         self.assertEqual(self.pipes[2].desc, "yt1")
 
+    def test_log_moves_past_the_lookup_once_the_media_address_is_found(self):
+        player, release, _calls = self.blocked_player()
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 1))
+        release.set()
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 2))
+        self.assertEqual(player.status()["log"][-1], "source: media address found, starting")
+
     def test_a_source_chosen_during_a_lookup_wins_over_the_late_result(self):
         player, release, _calls = self.blocked_player()
         self.assertTrue(wait_for(lambda: len(self.pipes) == 1))

@@ -303,6 +303,8 @@ class Player:
                         current = (self.source, self.generation)
                     if current != built:
                         continue
+                    if not isinstance(kind, Exception):
+                        self._note("source: media address found, starting")
                     src = self._start_source(built, kind)
                     src_started, src_seeked = now, None
                     if src is None:
