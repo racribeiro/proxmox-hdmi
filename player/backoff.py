@@ -1,4 +1,6 @@
 MAX_BACKOFF_SECONDS = 300
+# A source that fails sooner than this after coming up is flapping: its backoff keeps growing.
+STABLE_PLAY_SECONDS = 60
 
 
 def retry_delay(base, failures):

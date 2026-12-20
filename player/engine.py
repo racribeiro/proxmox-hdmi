@@ -11,7 +11,7 @@ gi.require_version("Gst", "1.0")
 from gi.repository import GLib, Gst  # noqa: E402
 
 from audio_devices import NONE  # noqa: E402
-from backoff import retry_delay  # noqa: E402
+from backoff import STABLE_PLAY_SECONDS, retry_delay  # noqa: E402
 from looping import eos_action, error_action  # noqa: E402
 from pipelines import DECODERS, branch_for  # noqa: E402
 
@@ -228,6 +228,7 @@ class Player:
     def _run(self):
         display = src = built = audio = audio_built = pending = None
         display_retry = src_retry = src_started = audio_retry = 0.0
+        src_up_at = None
         src_seeked = None
         src_slow = False
         failures = attempt = 0
@@ -247,7 +248,7 @@ class Player:
                 want = (self.source, self.generation)
             if want != built or (src is None and pending is None and now >= src_retry):
                 self._stop(src)
-                src = pending = None
+                src = pending = src_up_at = None
                 if want != built:
                     failures = 0
                     with self.lock:
@@ -319,7 +320,7 @@ class Player:
                             self.source_up = True
                             self.started = time.time()
                     if first_up:
-                        failures = 0
+                        src_up_at = now
                         self._note("source: playing")
                 elif pipe is audio:
                     with self.lock:
@@ -353,6 +354,8 @@ class Player:
                     continue
                 self._stop(src)
                 src = None
+                played = src_up_at is not None and now - src_up_at >= STABLE_PLAY_SECONDS
+                src_up_at = None
                 with self.lock:
                     self.source_up = False
                     self.started = None
@@ -361,7 +364,7 @@ class Player:
                 if action != "retry":
                     src_retry = now
                 elif src_slow:
-                    failures += 1
+                    failures = 1 if played else failures + 1
                     src_retry = now + self._source_retry_delay(failures)
                 else:
                     src_retry = now + self.retry_seconds

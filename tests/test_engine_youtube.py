@@ -1,8 +1,9 @@
 import threading
+import time
 import unittest
 from unittest import mock
 
-from test_engine import FakeBusMessage, FakeMessage, FakePad, PlayerHarness, looping, wait_for
+from test_engine import FakeBusMessage, FakeMessage, FakePad, PlayerHarness, engine, looping, wait_for
 
 YOUTUBE = {"kind": "youtube", "url": "https://youtu.be/x"}
 
@@ -120,7 +121,16 @@ class SlowDescribeTest(PlayerHarness):
         self.assertTrue(wait_for(lambda: len(self.waits(player)) >= 4))
         self.assertEqual(self.waits(player)[:4], [f"source: retrying in {s} s" for s in (0.01, 0.02, 0.04, 0.08)])
 
-    def test_the_wait_starts_over_once_the_source_has_played(self):
+    def test_the_wait_keeps_doubling_for_a_source_that_fails_soon_after_it_starts_playing(self):
+        player = self.player(source=YOUTUBE, describe=lambda src: "yt", slow=lambda src: True, retry=0.01)
+        for built in (2, 3, 4):
+            self.assertTrue(wait_for(lambda: len(self.pipes) == built))
+            self.pipes[built - 1].bus.handler(None, FakeMessage(self.pipes[built - 1], "PLAYING"), None)
+            self.pipes[built - 1].bus.handler(None, FakeBusMessage("ERROR"), None)
+        self.assertTrue(wait_for(lambda: len(self.waits(player)) >= 3))
+        self.assertEqual(self.waits(player)[:3], [f"source: retrying in {s} s" for s in (0.01, 0.02, 0.04)])
+
+    def test_the_wait_starts_over_once_the_source_has_played_stably(self):
         failures = []
 
         def describe(src):
@@ -129,14 +139,16 @@ class SlowDescribeTest(PlayerHarness):
                 raise ValueError("HTTP Error 429")
             return "yt", None
 
-        player = self.player(source=YOUTUBE, describe=describe, slow=lambda src: True, retry=0.01)
-        self.assertTrue(wait_for(lambda: len(self.pipes) == 2))
-        self.assertEqual(self.waits(player), ["source: retrying in 0.01 s", "source: retrying in 0.02 s"])
-        self.pipes[1].bus.handler(None, FakeMessage(self.pipes[1], "PLAYING"), None)
-        self.assertTrue(wait_for(lambda: player.status()["running"]))
-        self.pipes[1].bus.handler(None, FakeBusMessage("ERROR"), None)
-        self.assertTrue(wait_for(lambda: len(self.waits(player)) == 3))
-        self.assertEqual(self.waits(player)[2], "source: retrying in 0.01 s")
+        with mock.patch.object(engine, "STABLE_PLAY_SECONDS", 0.03):
+            player = self.player(source=YOUTUBE, describe=describe, slow=lambda src: True, retry=0.01)
+            self.assertTrue(wait_for(lambda: len(self.pipes) == 2))
+            self.assertEqual(self.waits(player), ["source: retrying in 0.01 s", "source: retrying in 0.02 s"])
+            self.pipes[1].bus.handler(None, FakeMessage(self.pipes[1], "PLAYING"), None)
+            self.assertTrue(wait_for(lambda: player.status()["running"]))
+            time.sleep(0.05)
+            self.pipes[1].bus.handler(None, FakeBusMessage("ERROR"), None)
+            self.assertTrue(wait_for(lambda: len(self.waits(player)) == 3))
+            self.assertEqual(self.waits(player)[2], "source: retrying in 0.01 s")
 
     def test_the_wait_starts_over_when_another_source_is_chosen(self):
         player = self.failing_lookups()
