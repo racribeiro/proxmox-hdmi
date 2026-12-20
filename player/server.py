@@ -42,6 +42,18 @@ def env_bind_address():
         raise SystemExit(f"PLAYER_BIND must be an IPv4 or IPv6 address, got {raw!r}") from None
 
 
+# An address that parses but is not on the host fails only here; exiting with a line keeps it
+# out of a traceback (and a restart loop's worth of them).
+def listen(bind, port):
+    class Server(ThreadingHTTPServer):
+        address_family = socket.AF_INET6 if bind.version == 6 else socket.AF_INET
+
+    try:
+        return Server((str(bind), port), Handler)
+    except OSError as exc:
+        raise SystemExit(f"cannot listen on {bind} port {port}: {exc.strerror}") from None
+
+
 def read_connector_size(connector, name):
     try:
         if (connector / "status").read_text().strip() != "connected":
@@ -423,6 +435,8 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if len(TOKEN) < 16:
         raise SystemExit("PLAYER_TOKEN must be at least 16 characters")
+    # Before Player: a bad address must not leave the display grabbed on the way out.
+    httpd = listen(env_bind_address(), PORT)
     IMAGES.mkdir(parents=True, exist_ok=True)
     PREVIEW.mkdir(parents=True, exist_ok=True)
     from engine import Player
@@ -440,9 +454,4 @@ if __name__ == "__main__":
         resolve_audio,
         lambda source: source["kind"] == "youtube",
     )
-    bind = env_bind_address()
-
-    class Server(ThreadingHTTPServer):
-        address_family = socket.AF_INET6 if bind.version == 6 else socket.AF_INET
-
-    Server((str(bind), PORT), Handler).serve_forever()
+    httpd.serve_forever()

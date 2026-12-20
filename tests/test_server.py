@@ -1,4 +1,5 @@
 import http.client
+import ipaddress
 import json
 import os
 import socket
@@ -136,6 +137,23 @@ class EnvTest(unittest.TestCase):
             with mock.patch.dict(os.environ, {"PLAYER_BIND": bad}):
                 with self.assertRaisesRegex(SystemExit, "PLAYER_BIND must be an IPv4 or IPv6 address"):
                     server.env_bind_address()
+
+    def test_an_empty_bind_means_every_interface(self):
+        with mock.patch.dict(os.environ, {"PLAYER_BIND": ""}):
+            self.assertEqual(str(server.env_bind_address()), "0.0.0.0")
+
+    def test_bind_keeps_an_ipv6_scope(self):
+        with mock.patch.dict(os.environ, {"PLAYER_BIND": "fe80::1%eth0"}):
+            self.assertEqual(str(server.env_bind_address()), "fe80::1%eth0")
+
+    def test_an_address_the_host_does_not_have_stops_with_a_message(self):
+        with self.assertRaisesRegex(SystemExit, r"cannot listen on 192\.0\.2\.1 port 0: "):
+            server.listen(ipaddress.ip_address("192.0.2.1"), 0)
+
+    def test_listens_on_a_local_address(self):
+        httpd = server.listen(ipaddress.ip_address("127.0.0.1"), 0)
+        self.addCleanup(httpd.server_close)
+        self.assertEqual(httpd.server_address[0], "127.0.0.1")
 
     def test_kms_names_cannot_add_pipeline_elements(self):
         with mock.patch.dict(os.environ, {"PLAYER_KMS_DRIVER": "i915 ! filesink location=/x"}):
