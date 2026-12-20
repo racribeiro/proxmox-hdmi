@@ -16,9 +16,11 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 # yt-dlp resolves YouTube links. Pinned and checked against its release checksum; YouTube changes
-# often, so bump both together (SHA2-256SUMS on the release page).
-RUN curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_linux -o /usr/local/bin/yt-dlp \
- && echo '57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a  /usr/local/bin/yt-dlp' | sha256sum -c - \
+# often, so bump both together (SHA2-256SUMS on the release page). The pure-Python release runs on
+# the image's python3: the standalone yt-dlp_linux build unpacks its own runtime on every lookup and
+# peaked near 150 MB against about 50 MB, which matters in a 384 MB container.
+RUN curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp -o /usr/local/bin/yt-dlp \
+ && echo '64dc23fcd1838b1c085d20b4e60c63add7d8847f93348f58f28dc91ddf9a07cf  /usr/local/bin/yt-dlp' | sha256sum -c - \
  && chmod 0755 /usr/local/bin/yt-dlp
 
 RUN yt-dlp --version
