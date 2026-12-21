@@ -314,7 +314,7 @@ class AudioPipelineTest(unittest.TestCase):
     def test_output_pipeline_has_no_device_and_does_not_provide_the_clock(self):
         desc = pipelines.audio_output_description()
         self.assertTrue(desc.startswith("interaudiosrc channel=hdmi "))
-        self.assertIn("alsasink name=out provide-clock=false", desc)
+        self.assertIn("volume name=vol ! alsasink name=out provide-clock=false", desc)
         self.assertNotIn("device", desc)
 
     def test_av_offset_delays_the_video_when_positive_and_the_audio_when_negative(self):
@@ -516,7 +516,7 @@ class AudioSettingsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(server, "AUDIO_FILE", Path(tmp) / "audio.json"), \
                 mock.patch.object(server, "AUDIO_DEFAULT", "hw:CARD=PCH,DEV=3"):
             self.assertEqual(server.load_audio(), "hw:CARD=PCH,DEV=3")
-            server.save_audio("none")
+            server.save_audio("none", 100, False)
             self.assertEqual(server.load_audio(), "none")
 
     def test_corrupt_or_unsafe_file_falls_back_to_the_default(self):

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import youtube
 from buffering import STALL_SECONDS
+from postproc import scale_chain
 
 CHANNEL = "hdmi"
 # The element name the engine looks up to show or hide the buffering marker.
@@ -27,6 +28,8 @@ SINK = f"intervideosink channel={CHANNEL}"
 # The sink names the engine's teardown looks up, so it can stop them before the rest of a pipeline.
 VIDEO_SINK = "vsink"
 AUDIO_SINK = "asink"
+# The element name the engine looks up to set the volume.
+VOLUME = "vol"
 # Fixed, so the output pipeline never renegotiates when the source's audio changes.
 AUDIO_CAPS = "audio/x-raw,format=S16LE,rate=48000,channels=2,layout=interleaved"
 
@@ -109,7 +112,7 @@ def display_description(preview_dir, width=1920, height=1080, driver=None, bus_i
     )
 
 
-def _branches(width, height, av_offset_ms):
+def _branches(width, height, av_offset_ms, gpu_scale):
     video_sink, audio_sink = SINK, f"interaudiosink channel={CHANNEL} async=false"
     if av_offset_ms > 0:
         video_sink += f" ts-offset={av_offset_ms * 1_000_000}"
@@ -118,12 +121,7 @@ def _branches(width, height, av_offset_ms):
     video_sink += f" name={VIDEO_SINK}"
     audio_sink += f" name={AUDIO_SINK}"
     return {
-        # Without a fixed pixel-aspect-ratio videoscale fits any shape by changing the PAR, which
-        # kmssink ignores, so a 4:3 or vertical video would be stretched to the screen.
-        "video": (
-            f"videoconvert ! videoscale add-borders=true "
-            f"! video/x-raw,format=BGRx,width={width},height={height},pixel-aspect-ratio=1/1 ! {video_sink}"
-        ),
+        "video": f"{scale_chain(width, height, gpu_scale)} ! {video_sink}",
         "audio": f"audioconvert ! audioresample ! {AUDIO_CAPS} ! {audio_sink}",
         "discard": "fakesink sync=false async=false",
     }
@@ -136,21 +134,23 @@ def _branches(width, height, av_offset_ms):
 # A decoded source returns its decode branches apart: the engine links each one when a
 # uridecodebin exposes the matching pad, so media without audio (or without video) still ends
 # cleanly. A positive av_offset_ms delays the video, a negative one the audio.
+# gpu_scale moves the video branch's convert and scale onto vapostproc; the caller decides it once,
+# at startup. Image sources stay on the software chain: one still frame at 5 fps.
 # A YouTube link is resolved here by yt-dlp, which is slow: the engine calls this off its worker.
-def source_description(source, images_dir, width=1920, height=1080, av_offset_ms=0, resolve_youtube=youtube.media_uris):
+def source_description(source, images_dir, width=1920, height=1080, av_offset_ms=0, resolve_youtube=youtube.media_uris, gpu_scale=False):
     kind = source["kind"]
     if kind == "stream":
-        return f"uridecodebin name=d uri={source['uri']}", _branches(width, height, av_offset_ms)
+        return f"uridecodebin name=d uri={source['uri']}", _branches(width, height, av_offset_ms, gpu_scale)
     if kind == "video":
         path = _highlight_path(source, images_dir) if source.get("duration_seconds") is not None else images_dir / source["name"]
-        return f"uridecodebin name=d uri={path.as_uri()}", _branches(width, height, av_offset_ms)
+        return f"uridecodebin name=d uri={path.as_uri()}", _branches(width, height, av_offset_ms, gpu_scale)
     if kind == "youtube":
         if source.get("duration_seconds") is not None:
             path = _highlight_path(source, images_dir)
-            return f"uridecodebin name=d uri={path.as_uri()}", _branches(width, height, av_offset_ms)
+            return f"uridecodebin name=d uri={path.as_uri()}", _branches(width, height, av_offset_ms, gpu_scale)
         uris = resolve_youtube(source["url"])
         desc = " ".join(f"uridecodebin name={name} uri={uri}" for name, uri in zip(DECODERS, uris))
-        return desc, _branches(width, height, av_offset_ms)
+        return desc, _branches(width, height, av_offset_ms, gpu_scale)
     if kind == "image":
         return (
             f"filesrc location={images_dir / source['name']} ! decodebin ! imagefreeze is-live=true "
@@ -172,10 +172,11 @@ def branch_for(caps_name, linked):
 
 
 # The ALSA device is set as a property by the engine, never written into this string.
+# The volume element starts at full level; the engine sets the wanted one before the pipeline plays.
 # provide-clock=false keeps every pipeline on the system clock, so alsasink absorbs the
 # sound card's drift instead of the audio clock pulling the pipeline away from the video.
 def audio_output_description():
     return (
         f"interaudiosrc channel={CHANNEL} ! {AUDIO_CAPS} ! audioconvert ! audioresample "
-        f"! alsasink name=out provide-clock=false"
+        f"! volume name={VOLUME} ! alsasink name=out provide-clock=false"
     )
