@@ -14,6 +14,7 @@ from audio_devices import NONE  # noqa: E402
 from backoff import STABLE_PLAY_SECONDS, retry_delay  # noqa: E402
 from buffering import STALL_SECONDS, Buffer, Buffering  # noqa: E402
 from looping import eos_action, error_action  # noqa: E402
+from marker import Marker  # noqa: E402
 from pipelines import DECODERS, branch_for  # noqa: E402
 
 Gst.init(None)
@@ -54,6 +55,7 @@ class Player:
         self.restarts = 0
         self.display_up = False
         self.source_up = False
+        self.buffering = False
         self.audio_choice = audio_choice
         self.audio_generation = 0
         self.save_audio = save_audio
@@ -95,6 +97,7 @@ class Player:
             return {
                 "source": self.source,
                 "running": self.display_up and self.source_up,
+                "buffering": self.buffering,
                 "since": self.started,
                 "restarts": self.restarts,
                 "log": list(self.log),
@@ -238,6 +241,7 @@ class Player:
         src_seeked = None
         src_slow = False
         buffering = Buffering()
+        marker = Marker()
         failures = attempt = audio_attempt = 0
         while True:
             with self.lock:
@@ -247,6 +251,7 @@ class Player:
             if display is None and now >= display_retry:
                 self.before_display()
                 display = self._start("display", self.display_desc)
+                marker.reset()
                 if display is None:
                     display_retry = now + self.retry_seconds
                 with self.lock:
@@ -277,6 +282,13 @@ class Player:
                     src_started, src_seeked = time.monotonic(), None
                     if src is None:
                         src_retry = now + self.retry_seconds
+
+            # paused_at is set only for a source actually paused for buffering, and cleared on resume,
+            # stall, failure and rebuild, so it alone says whether the marker belongs on screen.
+            marker.sync(display, paused_at is not None)
+            if (paused_at is not None) != self.buffering:
+                with self.lock:
+                    self.buffering = paused_at is not None
 
             with self.lock:
                 want_audio = (self.audio_choice, self.audio_generation)

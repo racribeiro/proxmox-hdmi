@@ -202,7 +202,7 @@ async function refresh() {
   try {
     const st = await (await api("/api/state")).json();
     $("dot").classList.toggle("on", st.running);
-    $("now").textContent = `${describe(st.source)} · ${st.running ? "playing" : "not running"}` +
+    $("now").textContent = `${describe(st.source)} · ${st.running ? (st.buffering ? "buffering" : "playing") : "not running"}` +
       (st.restarts ? ` · restarted ${st.restarts}×` : "") + ` · audio: ${audioText(st.audio)}`;
     $("audio-status").textContent = audioText(st.audio) + (audioEnumError ? ` · ${audioEnumError}` : "");
     $("log").textContent = st.log.join("\n") || "(none)";

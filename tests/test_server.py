@@ -20,6 +20,7 @@ import looping  # noqa: E402
 import pipelines  # noqa: E402
 import server  # noqa: E402
 import streams as streams_module  # noqa: E402
+from buffering import STALL_SECONDS  # noqa: E402
 from streams import StreamStore  # noqa: E402
 
 
@@ -231,6 +232,21 @@ class PipelineTest(unittest.TestCase):
         desc = pipelines.display_description("/run/preview")
         self.assertTrue(desc.startswith("intervideosrc channel=hdmi "))
         self.assertIn("multifilesink location=/run/preview/%06d.jpg", desc)
+
+    def test_display_holds_the_last_frame_past_a_stall_and_starts_with_the_marker_hidden(self):
+        desc = pipelines.display_description("/run/preview")
+        self.assertIn(f"intervideosrc channel=hdmi timeout={(STALL_SECONDS + 5) * 10**9} ", desc)
+        marker = desc.split("gdkpixbufoverlay ")[1].split(" ! tee")[0]
+        self.assertIn(f"name={pipelines.MARKER} ", marker)
+        self.assertIn("alpha=0 ", marker)
+        self.assertTrue(pipelines.MARKER_PNG.is_file())
+        self.assertLess(desc.index("gdkpixbufoverlay"), desc.index("tee name=t"))
+
+    def test_marker_scales_with_the_output(self):
+        small = pipelines.display_description("/run/preview", width=1920, height=1080)
+        large = pipelines.display_description("/run/preview", width=3840, height=2160)
+        self.assertIn("overlay-width=240 overlay-height=72 offset-x=-40 offset-y=40", small)
+        self.assertIn("overlay-width=480 overlay-height=144 offset-x=-80 offset-y=80", large)
 
     def test_kmssink_has_no_device_selection_by_default(self):
         sink = kmssink(pipelines.display_description("/run/preview"))

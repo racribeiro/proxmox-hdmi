@@ -44,7 +44,7 @@ class FakePipe:
         self.bus = FakeBus()
         self.seekable = True
         self.seeks = []
-        self.elements = {"d": FakeElement(), "out": FakeElement()}
+        self.elements = {"d": FakeElement(), "out": FakeElement(), "marker": FakeElement()}
         if "name=a " in desc:
             self.elements["a"] = FakeElement()
         self.added = []

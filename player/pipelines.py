@@ -1,6 +1,21 @@
+from pathlib import Path
+
 import youtube
+from buffering import STALL_SECONDS
 
 CHANNEL = "hdmi"
+# The element name the engine looks up to show or hide the buffering marker.
+MARKER = "marker"
+MARKER_PNG = Path(__file__).with_name("static") / "buffering.png"
+# intervideosrc holds the last frame this long after the source stops sending, then outputs black.
+# A buffering pause pauses the source for up to STALL_SECONDS, so the picture has to outlast it, with
+# room for the frames still in the pipeline when it began. A source that is torn down (stop, switch,
+# failure) still goes black at once; one that hangs without an error holds its last frame this long.
+HOLD_NS = round((STALL_SECONDS + 5) * 1_000_000_000)
+# Marker size and margin as fractions of the output, so it reads the same at 1080p and 4K.
+MARKER_WIDTH_RATIO = 1 / 8
+MARKER_ASPECT = 3 / 10
+MARKER_MARGIN_RATIO = 1 / 27
 PREVIEW_WIDTH = 640
 # The uridecodebin names in a source description; the engine links each one's pads.
 DECODERS = ("d", "a")
@@ -27,9 +42,15 @@ def display_description(preview_dir, width=1920, height=1080, driver=None, bus_i
     sink += " sync=false"
     if skip_vsync:
         sink += " skip-vsync=true"
+    marker_width = round(width * MARKER_WIDTH_RATIO)
+    marker = (
+        f"gdkpixbufoverlay name={MARKER} location=\"{MARKER_PNG}\" alpha=0 overlay-width={marker_width} "
+        f"overlay-height={round(marker_width * MARKER_ASPECT)} "
+        f"offset-x=-{round(height * MARKER_MARGIN_RATIO)} offset-y={round(height * MARKER_MARGIN_RATIO)}"
+    )
     return (
-        f"intervideosrc channel={CHANNEL} "
-        f"! {_caps(width, height, '30/1')} ! tee name=t "
+        f"intervideosrc channel={CHANNEL} timeout={HOLD_NS} "
+        f"! {_caps(width, height, '30/1')} ! {marker} ! tee name=t "
         f"t. ! queue max-size-buffers=2 leaky=downstream ! {sink} "
         f"t. ! queue max-size-buffers=1 leaky=downstream ! videorate drop-only=true max-rate={preview_fps} "
         f"! videoscale ! video/x-raw,width={PREVIEW_WIDTH},height={preview_height} ! jpegenc quality=70 "
