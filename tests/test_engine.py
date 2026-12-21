@@ -67,6 +67,7 @@ class FakePipe:
         self.pause_result = "SUCCESS"
         self.device_at_start = None
         self.volume_at_start = None
+        self.mute_at_start = None
         self.null_gate = None
 
     created = []
@@ -103,6 +104,7 @@ class FakePipe:
         if state == "PLAYING":
             self.device_at_start = self.elements["out"].props.get("device")
             self.volume_at_start = self.elements["vol"].props.get("volume")
+            self.mute_at_start = self.elements["vol"].props.get("mute")
         if state == "PAUSED":
             return self.pause_result
         return self.start_result if state == "PLAYING" else "SUCCESS"
@@ -239,17 +241,19 @@ class PlayerHarness(unittest.TestCase):
             self.addCleanup(patcher.stop)
         self.saved_audio = []
         self.saved_volumes = []
+        self.saved_mutes = []
         self.audio_start_fails = False
 
-    def save_audio(self, choice, volume):
+    def save_audio(self, choice, volume, mute):
         self.saved_audio.append(choice)
         self.saved_volumes.append(volume)
+        self.saved_mutes.append(mute)
 
     def player(self, save=lambda source: None, source=None, audio="none", resolve=lambda choice: choice, retry=60,
-               describe=lambda source: (source["kind"], source.get("branches")), slow=lambda source: False, volume=100):
+               describe=lambda source: (source["kind"], source.get("branches")), slow=lambda source: False, volume=100, mute=False):
         player = engine.Player(
             source or {"kind": "a"}, save, "display", lambda: None, describe, retry,
-            audio, self.save_audio, "audio-out", resolve, slow, volume,
+            audio, self.save_audio, "audio-out", resolve, slow, volume, mute,
         )
         # Runs before the Gst patches are undone, so the worker never sees the unpatched fakes.
         self.addCleanup(self.close, player)
@@ -363,7 +367,7 @@ class PlayerTest(PlayerHarness):
     def test_status_is_not_blocked_while_the_audio_choice_is_being_saved(self):
         saving, release = threading.Event(), threading.Event()
 
-        def save_audio(choice, volume):
+        def save_audio(choice, volume, mute):
             saving.set()
             release.wait(3)
 
@@ -410,7 +414,7 @@ class PlayerTest(PlayerHarness):
         player, _source, audio = self.audio_player(audio="auto", resolve=lambda choice: "hw:CARD=PCH,DEV=3")
         self.assertEqual((audio.device_at_start, audio.desc), ("hw:CARD=PCH,DEV=3", "audio-out"))
         self.assertEqual(player.status()["audio"], {
-            "selected": "auto", "active": "hw:CARD=PCH,DEV=3", "state": "starting", "error": None, "volume": 100,
+            "selected": "auto", "active": "hw:CARD=PCH,DEV=3", "state": "starting", "error": None, "volume": 100, "mute": False,
         })
         audio.bus.handler(None, FakeMessage(audio, "PLAYING"), None)
         self.assertTrue(wait_for(lambda: player.status()["audio"]["state"] == "playing"))
@@ -418,7 +422,7 @@ class PlayerTest(PlayerHarness):
     def test_audio_choice_none_builds_no_audio_pipeline(self):
         player = self.player(audio="none")
         self.assertTrue(wait_for(lambda: len(self.pipes) == 2))
-        self.assertEqual(player.status()["audio"], {"selected": "none", "active": None, "state": "off", "error": None, "volume": 100})
+        self.assertEqual(player.status()["audio"], {"selected": "none", "active": None, "state": "off", "error": None, "volume": 100, "mute": False})
 
     def test_auto_without_a_device_builds_no_audio_pipeline_and_says_so(self):
         player = self.player(audio="auto", resolve=lambda choice: None)

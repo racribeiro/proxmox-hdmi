@@ -36,6 +36,13 @@ class AutoRecheckTest(PlayerHarness):
         self.assertTrue(wait_for(lambda: len(self.pipes) == 4))
         self.assertEqual(self.pipes[3].volume_at_start, 0.25)
 
+    def test_the_mute_survives_a_rebuild_after_a_hotplug(self):
+        player, _, _ = self.audio_player("auto", self.resolve)
+        player.set_audio(mute=True)
+        self.pick = SECOND
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 4))
+        self.assertEqual(self.pipes[3].mute_at_start, True)
+
     def test_auto_leaves_the_audio_output_alone_when_the_pick_is_unchanged(self):
         self.audio_player("auto", self.resolve)
         self.assertTrue(wait_for(lambda: len(self.calls) >= 4))

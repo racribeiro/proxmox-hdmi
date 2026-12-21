@@ -516,7 +516,7 @@ class AudioSettingsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(server, "AUDIO_FILE", Path(tmp) / "audio.json"), \
                 mock.patch.object(server, "AUDIO_DEFAULT", "hw:CARD=PCH,DEV=3"):
             self.assertEqual(server.load_audio(), "hw:CARD=PCH,DEV=3")
-            server.save_audio("none", 100)
+            server.save_audio("none", 100, False)
             self.assertEqual(server.load_audio(), "none")
 
     def test_corrupt_or_unsafe_file_falls_back_to_the_default(self):
