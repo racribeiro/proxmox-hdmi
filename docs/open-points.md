@@ -29,7 +29,7 @@ Known issues and follow-ups, most important first within each group. Remove an e
 
 ## Robustness
 
-- **A large rejected upload may still reach the browser as a network error.** After a 400 or 413 the server reads and discards the rest for at most 3 s or 8 MiB (`player/linger.py`), which covers small and medium uploads. A larger one, such as a 100 MB file of the wrong type, is still sending when the socket closes, so the kernel resets it; browsers that read the response only after sending the whole body (Firefox) then show a network failure. Untested from a browser on another machine.
+- **A large rejected upload may still reach the browser as a network error.** After a 400 or 413 the server reads and discards the rest for at most 3 s or 8 MiB (`player/linger.py`), which covers small and medium uploads. A larger one, such as a 100 MB file of the wrong type, is still sending when the socket closes, so the kernel resets it; browsers that read the response only after sending the whole body (Firefox) then show a network failure. A raw-socket client that sends first and reads after got its 400 or 413 up to about 10 MiB (the 8 MiB linger plus socket buffers; measured over the LAN on the Thor sibling) and a send error above that, though the reply could still be read. Untested from a real browser.
 - **A GStreamer crash takes down the whole server.** Pipelines run in-process, so a segfault in a decoder kills the service; compose's `restart: unless-stopped` brings it back in a few seconds.
 - **A stream that hangs on teardown blocks switches.** `_stop` calls `set_state(NULL)` on the single worker thread with no timeout (`player/engine.py`); later switches are saved but not applied until it returns. Move the source teardown to a helper thread if it shows up.
 
