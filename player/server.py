@@ -13,6 +13,7 @@ from urllib.parse import unquote, urlparse
 from audio_devices import AUTO, clean_device, list_devices, resolve
 from linger import linger_close
 from pipelines import audio_output_description, display_description, source_description
+from postproc import gpu_postproc
 from streams import PRESET_KINDS, StreamStore, clean_name, write_private_json
 from uploads import HEAD_BYTES, matches
 from youtube import clean_page_url
@@ -447,14 +448,16 @@ if __name__ == "__main__":
     httpd = listen(env_bind_address(), PORT)
     IMAGES.mkdir(parents=True, exist_ok=True)
     PREVIEW.mkdir(parents=True, exist_ok=True)
-    from engine import Player
+    from engine import Gst, Player
 
+    gpu_scale = gpu_postproc(Gst, WIDTH, HEIGHT)
+    print("video convert and scale:", "vapostproc" if gpu_scale else "software", flush=True)
     player = Player(
         load_source(),
         save_source,
         display_description(PREVIEW, WIDTH, HEIGHT, KMS_DRIVER, KMS_BUS_ID, KMS_SKIP_VSYNC),
         clear_preview,
-        lambda source: source_description(source, IMAGES, WIDTH, HEIGHT, AV_OFFSET_MS),
+        lambda source: source_description(source, IMAGES, WIDTH, HEIGHT, AV_OFFSET_MS, gpu_scale=gpu_scale),
         RETRY_SECONDS,
         load_audio(),
         save_audio,

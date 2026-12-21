@@ -2,6 +2,7 @@ from pathlib import Path
 
 import youtube
 from buffering import STALL_SECONDS
+from postproc import scale_chain
 
 CHANNEL = "hdmi"
 # The element name the engine looks up to show or hide the buffering marker.
@@ -61,7 +62,7 @@ def display_description(preview_dir, width=1920, height=1080, driver=None, bus_i
     )
 
 
-def _branches(width, height, av_offset_ms):
+def _branches(width, height, av_offset_ms, gpu_scale):
     video_sink, audio_sink = SINK, f"interaudiosink channel={CHANNEL} async=false"
     if av_offset_ms > 0:
         video_sink += f" ts-offset={av_offset_ms * 1_000_000}"
@@ -70,12 +71,7 @@ def _branches(width, height, av_offset_ms):
     video_sink += f" name={VIDEO_SINK}"
     audio_sink += f" name={AUDIO_SINK}"
     return {
-        # Without a fixed pixel-aspect-ratio videoscale fits any shape by changing the PAR, which
-        # kmssink ignores, so a 4:3 or vertical video would be stretched to the screen.
-        "video": (
-            f"videoconvert ! videoscale add-borders=true "
-            f"! video/x-raw,format=BGRx,width={width},height={height},pixel-aspect-ratio=1/1 ! {video_sink}"
-        ),
+        "video": f"{scale_chain(width, height, gpu_scale)} ! {video_sink}",
         "audio": f"audioconvert ! audioresample ! {AUDIO_CAPS} ! {audio_sink}",
         "discard": "fakesink sync=false async=false",
     }
@@ -88,17 +84,19 @@ def _branches(width, height, av_offset_ms):
 # A decoded source returns its decode branches apart: the engine links each one when a
 # uridecodebin exposes the matching pad, so media without audio (or without video) still ends
 # cleanly. A positive av_offset_ms delays the video, a negative one the audio.
+# gpu_scale moves the video branch's convert and scale onto vapostproc; the caller decides it once,
+# at startup. Image sources stay on the software chain: one still frame at 5 fps.
 # A YouTube link is resolved here by yt-dlp, which is slow: the engine calls this off its worker.
-def source_description(source, images_dir, width=1920, height=1080, av_offset_ms=0, resolve_youtube=youtube.media_uris):
+def source_description(source, images_dir, width=1920, height=1080, av_offset_ms=0, resolve_youtube=youtube.media_uris, gpu_scale=False):
     kind = source["kind"]
     if kind == "stream":
-        return f"uridecodebin name=d uri={source['uri']}", _branches(width, height, av_offset_ms)
+        return f"uridecodebin name=d uri={source['uri']}", _branches(width, height, av_offset_ms, gpu_scale)
     if kind == "video":
-        return f"uridecodebin name=d uri={(images_dir / source['name']).as_uri()}", _branches(width, height, av_offset_ms)
+        return f"uridecodebin name=d uri={(images_dir / source['name']).as_uri()}", _branches(width, height, av_offset_ms, gpu_scale)
     if kind == "youtube":
         uris = resolve_youtube(source["url"])
         desc = " ".join(f"uridecodebin name={name} uri={uri}" for name, uri in zip(DECODERS, uris))
-        return desc, _branches(width, height, av_offset_ms)
+        return desc, _branches(width, height, av_offset_ms, gpu_scale)
     if kind == "image":
         return (
             f"filesrc location={images_dir / source['name']} ! decodebin ! imagefreeze is-live=true "
