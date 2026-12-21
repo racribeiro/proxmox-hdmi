@@ -18,4 +18,4 @@ services:
       # Docker creates an empty directory when it is missing, which changes nothing.
       - /mnt/host-hdmi:/host-drm:ro
     tmpfs:
-      - /run/preview
+      - /run/preview:uid=1000,gid=1000

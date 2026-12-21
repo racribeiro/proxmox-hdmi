@@ -1,5 +1,7 @@
 SERVICE := hdmi-player
 PORT    := 8092
+# The uid the player runs as in the image (Dockerfile); ./data must belong to it.
+PLAYER_UID := 1000
 # PLAYER_GPU=nvidia in player.env (or make start GPU=nvidia) adds the nvidia runtime override.
 GPU     ?= $(shell sed -n "s/^PLAYER_GPU=[\"' ]*\([a-z]*\).*/\1/p" player.env 2>/dev/null)
 # Audio passthrough is added when the host has /dev/snd; PLAYER_AUDIO=0 in player.env turns it off.
@@ -31,6 +33,8 @@ build: ## Build the image
 start: ## Build if needed and start the player in the background
 	@test -f player.env || { echo "no player.env: run make generate-token" >&2; exit 1; }
 	mkdir -p data
+	@if [ "$$(id -u)" = 0 ]; then chown -R $(PLAYER_UID):$(PLAYER_UID) data; fi
+	@if [ -n "$$(find data ! -uid $(PLAYER_UID) -print -quit)" ]; then echo "data/ must be owned by uid $(PLAYER_UID), the player's user: run sudo chown -R $(PLAYER_UID):$(PLAYER_UID) data" >&2; exit 1; fi
 	$(COMPOSE) up -d --build
 
 stop: ## Stop and remove the container

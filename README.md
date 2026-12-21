@@ -72,6 +72,20 @@ Settings go in `player.env` (see `player.env.example`; `make generate-token` kee
 
 Uploaded JPG, PNG, and MP4 files (up to 100 MB each, rejected with 400 when their first bytes do not match the extension) and the last chosen source are kept in `./data`.
 
+### Non-root container
+
+The player runs as `player` (uid/gid 1000), not as root. Its only writable paths are `/data` (the bind-mounted `./data`: `images/`, `state.json`, `audio.json`, `streams.json`), `/run/preview` (tmpfs) and its home directory (GStreamer registry, yt-dlp cache; lost when the container is recreated). Access to `/dev/dri` and `/dev/snd` comes from the numeric gids in `VIDEO_GID`, `RENDER_GID` and `AUDIO_GID`, added with compose `group_add`; they must be the gids the device nodes have inside the LXC (the `gid=` of `pct set -devN`), which differ per host, not the group names of the image. The NVIDIA profile uses the same `group_add` for `/dev/dri` and should need no further change (untested, see [docs/open-points.md](docs/open-points.md)).
+
+`./data` must belong to uid 1000, and the files the player writes there are mode 0600, so a `./data` from an earlier root deployment is unreadable to the new user until its owner is changed. `make start` (and so `make update` and `make deploy`) does that: run as root, as it normally is in the LXC, it creates `data/` and runs `chown -R 1000:1000 data`; run as another user, it stops before starting the container and names the command to run:
+
+```sh
+sudo chown -R 1000:1000 data
+```
+
+A player that cannot write `./data` exits at startup with `PermissionError` in `make logs`.
+
+A wrong device gid used to be masked, since root in the container bypasses file permissions; as uid 1000 it is an error. Compare the gids that `make check-gpu` and `make check-audio` list for the device nodes with `VIDEO_GID`, `RENDER_GID` and `AUDIO_GID` in `player.env`: a mismatch shows as "Permission denied" from `kmssink` or `alsasink`, or as a libav decoder where VA-API was expected.
+
 ## Audio
 
 Sound goes out through ALSA (`alsasink`) to one device, chosen on the page ("Audio output") or with `GET/PUT /api/audio`; the choice is kept in `./data/audio.json` and overrides `PLAYER_AUDIO_DEVICE`.

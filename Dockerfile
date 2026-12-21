@@ -27,6 +27,15 @@ RUN yt-dlp --version
 
 ENV PYTHONUNBUFFERED=1
 
+# Runs as uid 1000. /dev/dri and /dev/snd access comes from compose group_add (the gids the device
+# nodes have in the container), not from group membership in the image. The home directory holds
+# the GStreamer registry and the yt-dlp cache; /data and /run/preview are the only other writable paths.
+RUN userdel -r ubuntu \
+ && useradd -m -u 1000 -s /usr/sbin/nologin player \
+ && mkdir -p /data /run/preview \
+ && chown player:player /data /run/preview
+
 COPY player /app
 WORKDIR /app
+USER player
 CMD ["python3", "/app/server.py"]
