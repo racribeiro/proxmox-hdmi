@@ -12,7 +12,7 @@ RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       python3 python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-tools gstreamer1.0-plugins-base \
       gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav ca-certificates \
-      intel-media-va-driver i965-va-driver-shaders mesa-va-drivers vainfo gstreamer1.0-alsa alsa-utils curl \
+      intel-media-va-driver i965-va-driver-shaders mesa-va-drivers vainfo gstreamer1.0-alsa alsa-utils ffmpeg curl \
  && rm -rf /var/lib/apt/lists/*
 
 # yt-dlp resolves YouTube links. Pinned and checked against its release checksum; YouTube changes

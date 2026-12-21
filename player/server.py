@@ -1,6 +1,7 @@
 import hmac
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
@@ -159,7 +160,12 @@ def validate(source):
             raise ValueError("unsupported stream URI")
         return {"kind": "stream", "uri": uri, "loop": clean_loop(source)}
     if kind == "youtube":
-        return {"kind": "youtube", "url": clean_page_url(source.get("url")), "loop": clean_loop(source)}
+        options = segment_options(source)
+        if options.get("duration_seconds", 0) > 300:
+            raise ValueError("highlight duration must not exceed 300 seconds")
+        if options.get("start_seconds", 0) and "duration_seconds" not in options:
+            raise ValueError("a nonzero highlight start needs duration_seconds")
+        return {"kind": "youtube", "url": clean_page_url(source.get("url")), "loop": clean_loop(source), **options}
     if kind == "image":
         name = str(source.get("name", ""))
         if not NAME_RE.match(name) or not (IMAGES / name).is_file():
@@ -169,8 +175,35 @@ def validate(source):
         name = str(source.get("name", ""))
         if Path(name).suffix.lower() not in VIDEO_EXT or not NAME_RE.match(name) or not (IMAGES / name).is_file():
             raise ValueError("unknown MP4 video")
-        return {"kind": "video", "name": name, "loop": clean_loop(source)}
+        options = segment_options(source)
+        if options.get("start_seconds", 0) and "duration_seconds" not in options:
+            raise ValueError("a nonzero highlight start needs duration_seconds")
+        if options.get("duration_seconds", 0) > 300:
+            raise ValueError("highlight duration must not exceed 300 seconds")
+        return {"kind": "video", "name": name, "loop": clean_loop(source), **options}
     raise ValueError("kind must be stream, youtube, image, video or off")
+
+
+def segment_options(source):
+    options = {}
+    for key in ("start_seconds", "duration_seconds"):
+        if key not in source:
+            continue
+        raw = source[key]
+        if isinstance(raw, bool):
+            raise ValueError(f"{key} must be a finite number of seconds")
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"{key} must be a finite number of seconds") from None
+        if not math.isfinite(value) or value < 0 or value > 86400:
+            raise ValueError(f"{key} must be between 0 and 86400 seconds")
+        if key == "duration_seconds" and value == 0:
+            raise ValueError("duration_seconds must be greater than zero")
+        options[key] = value
+    if options.get("start_seconds", 0) + options.get("duration_seconds", 0) > 86400:
+        raise ValueError("the selected segment must end within 86400 seconds")
+    return options
 
 
 def clean_loop(source):
@@ -460,6 +493,6 @@ if __name__ == "__main__":
         save_audio,
         audio_output_description(),
         resolve_audio,
-        lambda source: source["kind"] == "youtube",
+        lambda source: source["kind"] == "youtube" or source.get("duration_seconds") is not None,
     )
     httpd.serve_forever()

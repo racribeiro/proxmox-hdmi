@@ -411,7 +411,10 @@ class Player:
             elif role == "source" and pipe is src:
                 loop = built[0].get("loop", False)
                 if kind == "eos":
-                    action = eos_action(loop, now - src_started, lambda: self._rewind(src))
+                    if built[0].get("duration_seconds") is not None:
+                        action = "done"
+                    else:
+                        action = eos_action(loop, now - src_started, lambda: self._rewind(src))
                 elif kind == "stall":
                     action = "retry"
                 else:
@@ -432,7 +435,9 @@ class Player:
                     self.started = None
                     if action == "retry" and built[1] == self.generation:
                         self.restarts += 1
-                if action != "retry":
+                if action == "done":
+                    src_retry = now + 86400
+                elif action != "retry":
                     src_retry = now
                 elif src_slow:
                     failures = 1 if played else failures + 1

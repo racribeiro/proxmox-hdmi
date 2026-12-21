@@ -1,3 +1,6 @@
+import hashlib
+import subprocess
+import uuid
 from pathlib import Path
 
 import youtube
@@ -30,6 +33,51 @@ AUDIO_CAPS = "audio/x-raw,format=S16LE,rate=48000,channels=2,layout=interleaved"
 
 def _caps(width, height, framerate):
     return f"video/x-raw,format=BGRx,width={width},height={height},framerate={framerate}"
+
+
+def _timestamp(seconds):
+    hours, remainder = divmod(seconds, 3600)
+    minutes, remainder = divmod(remainder, 60)
+    return f"{int(hours):02}:{int(minutes):02}:{remainder:06.3f}"
+
+
+def _highlight_path(source, images_dir):
+    start = source.get("start_seconds", 0)
+    duration = source["duration_seconds"]
+    fingerprint = hashlib.sha256(f"{source['kind']}:{source.get('url', source.get('name'))}:{start}:{duration}".encode()).hexdigest()[:16]
+    cache_dir = images_dir.parent / "highlights"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    output = cache_dir / f"highlight-{fingerprint}.mp4"
+    if output.is_file() and output.stat().st_size:
+        return output
+    temporary = cache_dir / f"highlight-{fingerprint}-{uuid.uuid4().hex}.part.mp4"
+
+    try:
+        if source["kind"] == "youtube":
+            section = f"*{_timestamp(start)}-{_timestamp(start + duration)}"
+            command = [
+                "yt-dlp", "--ignore-config", "--no-warnings", "--no-playlist", "--use-extractors", "youtube",
+                "--force-overwrites", "--download-sections", section, "--force-keyframes-at-cuts",
+                "-f", youtube.FORMAT, "--merge-output-format", "mp4", "-o", str(temporary), "--", source["url"],
+            ]
+        else:
+            command = [
+                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-ss", str(start), "-i", str(images_dir / source["name"]), "-t", str(duration),
+                "-map", "0:v:0", "-map", "0:a?", "-threads", "1", "-filter_threads", "1",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-c:a", "aac", "-b:a", "128k",
+                "-movflags", "+faststart", str(temporary),
+            ]
+        subprocess.run(command, check=True, capture_output=True, text=True, timeout=max(60, duration * 4))
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = getattr(exc, "stderr", "") or str(exc)
+        raise ValueError(f"highlight could not be prepared: {str(detail)[-300:].strip()}") from None
+    if not output.is_file() or output.stat().st_size == 0:
+        candidate = temporary
+        if not candidate.is_file() or candidate.stat().st_size == 0:
+            raise ValueError("highlight preparation produced no video")
+        candidate.replace(output)
+    return output
 
 
 # kmssink's driver-name and bus-id are only set when given: with neither, libdrm opens the
@@ -94,8 +142,12 @@ def source_description(source, images_dir, width=1920, height=1080, av_offset_ms
     if kind == "stream":
         return f"uridecodebin name=d uri={source['uri']}", _branches(width, height, av_offset_ms)
     if kind == "video":
-        return f"uridecodebin name=d uri={(images_dir / source['name']).as_uri()}", _branches(width, height, av_offset_ms)
+        path = _highlight_path(source, images_dir) if source.get("duration_seconds") is not None else images_dir / source["name"]
+        return f"uridecodebin name=d uri={path.as_uri()}", _branches(width, height, av_offset_ms)
     if kind == "youtube":
+        if source.get("duration_seconds") is not None:
+            path = _highlight_path(source, images_dir)
+            return f"uridecodebin name=d uri={path.as_uri()}", _branches(width, height, av_offset_ms)
         uris = resolve_youtube(source["url"])
         desc = " ".join(f"uridecodebin name={name} uri={uri}" for name, uri in zip(DECODERS, uris))
         return desc, _branches(width, height, av_offset_ms)
