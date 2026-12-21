@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from audio_devices import AUTO, clean_device, list_devices, resolve
+from linger import linger_close
 from pipelines import audio_output_description, display_description, source_description
 from streams import PRESET_KINDS, StreamStore, clean_name, write_private_json
 from uploads import HEAD_BYTES, matches
@@ -243,6 +244,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "proxmox-hdmi-player"
     # Per socket read, so a slow client is cut off but an upload that keeps sending is not.
     timeout = 10
+    unread_body = False
 
     def log_message(self, fmt, *args):
         pass
@@ -264,7 +266,13 @@ class Handler(BaseHTTPRequestHandler):
         self._send(status, json.dumps(obj).encode())
 
     def _error(self, status, message):
+        self.unread_body = self.headers.get("Content-Length", "0").strip() not in ("", "0")
         self._json({"error": message}, status)
+
+    def finish(self):
+        super().finish()
+        if self.unread_body:
+            linger_close(self.connection)
 
     def _json_body(self, limit):
         try:
