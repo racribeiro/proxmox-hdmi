@@ -38,6 +38,8 @@ pct set <vmid> -dev0 /dev/dri/card1,gid=44 -dev1 /dev/dri/renderD128,gid=992 -fe
 
 `gid` is the group the device node gets inside the container, not the host's group: `VIDEO_GID` and `RENDER_GID` in `player.env` must match it (defaults 44 and 992); `nesting=1` lets Docker run in the container. The container can be privileged or unprivileged; with older PVE that lacks `-devN`, use `lxc.cgroup2.devices.allow: c 226:* rwm` and `lxc.mount.entry: /dev/dri dev/dri none bind,optional,create=dir` in `/etc/pve/lxc/<vmid>.conf` instead.
 
+On a hardened host whose root umask is 0027 (set in `/etc/profile`), an unprivileged `pct create` fails while unpacking the template with `tar: /var/lib/lxc/<vmid>/rootfs: Cannot open: Permission denied`, because the container's root (uid 100000) cannot enter a 0750 directory. Remove the empty `/var/lib/lxc/<vmid>` it leaves and create the container with a normal umask, once: `sh -c 'umask 022; pct create <vmid> ...'`.
+
 Conditions on the host:
 
 - It must not boot with `nomodeset` (the kernel command line, `cat /proc/cmdline`).
