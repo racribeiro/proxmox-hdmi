@@ -16,6 +16,7 @@ from buffering import STALL_SECONDS, Buffer, Buffering  # noqa: E402
 from looping import eos_action, error_action  # noqa: E402
 from marker import Marker  # noqa: E402
 from pipelines import DECODERS, branch_for  # noqa: E402
+from teardown import SLOW_RELEASE_NOTE, PadGate, Teardown  # noqa: E402
 
 Gst.init(None)
 
@@ -27,7 +28,8 @@ class Player:
     rebuilt apart from the other two, so an audio failure never stops or restarts the video.
 
     One worker thread owns every pipeline; set() only records the wanted source and wakes it,
-    so a change that lands while a pipeline is being built is picked up on the next pass.
+    so a change that lands while a pipeline is being built is picked up on the next pass. A replaced
+    source pipeline is torn down on a helper thread (see teardown.py), so one that hangs blocks nothing.
     describe(source) returns (description, branches); branches (or None) are linked by
     _on_pad_added as uridecodebin exposes its pads. When slow_describe(source) is true (a link
     yt-dlp must resolve), describe runs on a helper thread and its result comes back as an event,
@@ -65,6 +67,8 @@ class Player:
         self.audio_active = None
         self.audio_error = None
         self.closed = False
+        self.teardown = Teardown()
+        self.gates = {}
         self.worker = threading.Thread(target=self._supervise, daemon=True)
         self.worker.start()
 
@@ -153,11 +157,11 @@ class Player:
             pipe.add(lone)
         if branches:
             # One set for every decoder: YouTube's separate video and audio tracks fill one branch each.
-            linked, linked_lock = set(), threading.Lock()
+            gate = self.gates[pipe] = PadGate()
             for name in DECODERS:
                 decoder = pipe.get_by_name(name)
                 if decoder is not None:
-                    decoder.connect("pad-added", self._on_pad_added, pipe, branches, linked, linked_lock)
+                    decoder.connect("pad-added", self._on_pad_added, pipe, branches, gate)
         if device:
             pipe.get_by_name("out").set_property("device", device)
         pipe.get_bus().set_sync_handler(self._watch(role, pipe), None)
@@ -172,14 +176,16 @@ class Player:
     # Runs on a streaming thread. Nothing may be raised here, and a branch that fails to link
     # is only logged: the rest of the media still plays.
     # rtspsrc can fire pad-added from several streaming threads, so choosing a branch and
-    # recording it as linked happen under one lock.
-    def _on_pad_added(self, _element, pad, pipe, branches, linked, linked_lock):
+    # recording it as linked happen under one lock, and a pipe being torn down links nothing more.
+    def _on_pad_added(self, _element, pad, pipe, branches, gate):
         bin_ = None
         try:
-            with linked_lock:
+            with gate.lock:
+                if gate.closed:
+                    return
                 caps = pad.get_current_caps() or pad.query_caps(None)
                 name = caps.get_structure(0).get_name()
-                branch = branch_for(name, linked)
+                branch = branch_for(name, gate.linked)
                 bin_ = Gst.parse_bin_from_description(branches[branch], True)
                 pipe.add(bin_)
                 bin_.sync_state_with_parent()
@@ -189,7 +195,7 @@ class Player:
                     self._drop_bin(pipe, bin_)
                     return
                 if branch != "discard":
-                    linked.add(branch)
+                    gate.linked.add(branch)
         except Exception as exc:
             self._note(f"source: could not link a pad: {exc}")
             self._drop_bin(pipe, bin_)
@@ -219,11 +225,14 @@ class Player:
             self.audio_state = "error" if device and pipe is None else state
         return pipe
 
-    @staticmethod
-    def _stop(pipe):
+    def _stop(self, pipe):
         if pipe is not None:
+            self.gates.pop(pipe, None)
             pipe.set_state(Gst.State.NULL)
             pipe.get_bus().set_sync_handler(None, None)
+
+    def _detach(self, pipe):
+        return self.teardown.detach(pipe, self.gates.pop(pipe, None))
 
     # The worker owns every pipeline, so if it dies playback is gone while status() still reads
     # running; exiting lets compose's restart policy bring the whole player back.
@@ -259,13 +268,15 @@ class Player:
             with self.lock:
                 want = (self.source, self.generation)
             if want != built or (src is None and pending is None and now >= src_retry):
-                self._stop(src)
+                released = self._detach(src)
                 src = pending = src_up_at = paused_at = None
                 buffering = Buffering()
                 if want != built:
                     failures = 0
                     with self.lock:
                         self.log.clear()
+                if not released:
+                    self._note(SLOW_RELEASE_NOTE)
                 built = want
                 with self.lock:
                     self.source_up = False
@@ -410,7 +421,8 @@ class Player:
                 if action == "seek":
                     src_started = src_seeked = now
                     continue
-                self._stop(src)
+                if not self._detach(src):
+                    self._note(SLOW_RELEASE_NOTE)
                 src = None
                 played_until = now if paused_at is None else paused_at
                 played = src_up_at is not None and played_until - src_up_at >= STABLE_PLAY_SECONDS
@@ -427,7 +439,8 @@ class Player:
                     src_retry = now + self._source_retry_delay(failures)
                 else:
                     src_retry = now + self.retry_seconds
-        for pipe in (audio, src, display):
+        self._detach(src)
+        for pipe in (audio, display):
             self._stop(pipe)
 
     # A source that cannot be described (yt-dlp failed, or returned something unsafe) is retried

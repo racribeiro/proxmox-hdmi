@@ -30,12 +30,20 @@ class FakeElement:
     def __init__(self):
         self.props = {}
         self.handlers = {}
+        self.states = []
+        self.parent = None
 
     def connect(self, signal, handler, *args):
         self.handlers[signal] = (handler, args)
 
     def set_property(self, name, value):
         self.props[name] = value
+
+    def set_state(self, state):
+        self.states.append(state)
+
+    def get_parent(self):
+        return self.parent
 
 
 class FakePipe:
@@ -44,7 +52,12 @@ class FakePipe:
         self.bus = FakeBus()
         self.seekable = True
         self.seeks = []
-        self.elements = {"d": FakeElement(), "out": FakeElement(), "marker": FakeElement()}
+        self.elements = {
+            "d": FakeElement(), "out": FakeElement(), "marker": FakeElement(),
+            "vsink": FakeElement(), "asink": FakeElement(),
+        }
+        for name in ("vsink", "asink"):
+            self.elements[name].parent = self
         if "name=a " in desc:
             self.elements["a"] = FakeElement()
         self.added = []
@@ -53,6 +66,7 @@ class FakePipe:
         self.start_result = "ASYNC"
         self.pause_result = "SUCCESS"
         self.device_at_start = None
+        self.null_gate = None
 
     created = []
 
@@ -82,6 +96,8 @@ class FakePipe:
         return self.bus
 
     def set_state(self, state):
+        if state == "NULL" and self.null_gate:
+            self.null_gate.wait()
         self.states.append(state)
         if state == "PLAYING":
             self.device_at_start = self.elements["out"].props.get("device")
@@ -177,6 +193,7 @@ fake_repository.Gst = gst
 
 with mock.patch.dict(sys.modules, {"gi": fake_gi, "gi.repository": fake_repository}):
     engine = importlib.import_module("engine")
+    teardown = importlib.import_module("teardown")
 
 
 def wait_for(condition):

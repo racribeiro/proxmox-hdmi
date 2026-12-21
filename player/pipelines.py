@@ -21,6 +21,9 @@ PREVIEW_WIDTH = 640
 DECODERS = ("d", "a")
 
 SINK = f"intervideosink channel={CHANNEL}"
+# The sink names the engine's teardown looks up, so it can stop them before the rest of a pipeline.
+VIDEO_SINK = "vsink"
+AUDIO_SINK = "asink"
 # Fixed, so the output pipeline never renegotiates when the source's audio changes.
 AUDIO_CAPS = "audio/x-raw,format=S16LE,rate=48000,channels=2,layout=interleaved"
 
@@ -64,6 +67,8 @@ def _branches(width, height, av_offset_ms):
         video_sink += f" ts-offset={av_offset_ms * 1_000_000}"
     elif av_offset_ms < 0:
         audio_sink += f" ts-offset={-av_offset_ms * 1_000_000}"
+    video_sink += f" name={VIDEO_SINK}"
+    audio_sink += f" name={AUDIO_SINK}"
     return {
         # Without a fixed pixel-aspect-ratio videoscale fits any shape by changing the PAR, which
         # kmssink ignores, so a 4:3 or vertical video would be stretched to the screen.
@@ -99,11 +104,11 @@ def source_description(source, images_dir, width=1920, height=1080, av_offset_ms
             f"filesrc location={images_dir / source['name']} ! decodebin ! imagefreeze is-live=true "
             f"! videoconvert ! videoscale add-borders=true "
             f"! {_caps(width, height, '5/1')},pixel-aspect-ratio=1/1 "
-            f"! {SINK}"
+            f"! {SINK} name={VIDEO_SINK}"
         ), None
     return (
         f"videotestsrc pattern=black is-live=true "
-        f"! {_caps(width, height, '1/1')} ! {SINK}"
+        f"! {_caps(width, height, '1/1')} ! {SINK} name={VIDEO_SINK}"
     ), None
 
 
