@@ -35,7 +35,10 @@ RUN userdel -r ubuntu \
  && mkdir -p /data /run/preview \
  && chown player:player /data /run/preview
 
+# COPY keeps the checkout's modes, and a clone made under a strict umask (0027 on hardened hosts)
+# leaves the code unreadable to uid 1000.
 COPY player /app
+RUN chmod -R a+rX /app
 WORKDIR /app
 USER player
 CMD ["python3", "/app/server.py"]
