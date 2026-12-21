@@ -1,9 +1,21 @@
+import contextlib
+import io
 import threading
 import unittest
 
 from test_engine import FakeBusMessage, PlayerHarness, wait_for
 
 AUTO_DEVICE = "hw:CARD=PCH,DEV=3"
+
+
+class AudioLogTest(PlayerHarness):
+    def test_the_started_audio_device_is_printed_to_the_log(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.player(audio=AUTO_DEVICE)
+            self.assertTrue(wait_for(lambda: len(self.pipes) == 3))
+            self.assertTrue(wait_for(lambda: "audio output:" in out.getvalue()))
+        self.assertIn(f"audio output: {AUTO_DEVICE}", out.getvalue())
 
 
 class VolumeTest(PlayerHarness):

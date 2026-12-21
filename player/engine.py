@@ -234,6 +234,8 @@ class Player:
         else:
             state = "no-device" if device is None else "starting"
         pipe = self._start("audio", self.audio_desc, device=device) if device else None
+        if pipe is not None:
+            print("audio output:", device, flush=True)
         with self.lock:
             self.audio_active = device
             self.audio_state = "error" if device and pipe is None else state

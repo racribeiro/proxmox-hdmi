@@ -469,6 +469,7 @@ if __name__ == "__main__":
     PREVIEW.mkdir(parents=True, exist_ok=True)
     from engine import Gst, Player
 
+    print(f"output size: {WIDTH}x{HEIGHT}", flush=True)
     gpu_scale = gpu_postproc(Gst, WIDTH, HEIGHT)
     print("video convert and scale:", "vapostproc" if gpu_scale else "software", flush=True)
     player = Player(
