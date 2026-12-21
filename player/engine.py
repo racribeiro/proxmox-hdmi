@@ -12,11 +12,12 @@ from gi.repository import GLib, Gst  # noqa: E402
 
 from audio_devices import AUTO, NONE  # noqa: E402
 from audio_recheck import Recheck  # noqa: E402
+from audio_volume import DEFAULT_VOLUME  # noqa: E402
 from backoff import STABLE_PLAY_SECONDS, retry_delay  # noqa: E402
 from buffering import STALL_SECONDS, Buffer, Buffering  # noqa: E402
 from looping import eos_action, error_action  # noqa: E402
 from marker import Marker  # noqa: E402
-from pipelines import DECODERS, branch_for  # noqa: E402
+from pipelines import DECODERS, VOLUME, branch_for  # noqa: E402
 from teardown import SLOW_RELEASE_NOTE, PadGate, Teardown  # noqa: E402
 
 Gst.init(None)
@@ -40,7 +41,7 @@ class Player:
 
     def __init__(
         self, source, save, display_desc, before_display, describe, retry_seconds,
-        audio_choice, save_audio, audio_desc, resolve_audio, slow_describe,
+        audio_choice, save_audio, audio_desc, resolve_audio, slow_describe, audio_volume=DEFAULT_VOLUME,
     ):
         self.lock = threading.Lock()
         self.save_lock = threading.Lock()
@@ -61,6 +62,7 @@ class Player:
         self.buffering = False
         self.audio_choice = audio_choice
         self.audio_generation = 0
+        self.audio_volume = audio_volume
         self.save_audio = save_audio
         self.audio_desc = audio_desc
         self.resolve_audio = resolve_audio
@@ -88,13 +90,19 @@ class Player:
                 self.restarts = 0
         self.events.put(None)
 
-    def set_audio(self, choice):
+    def set_audio(self, choice=None, volume=None):
         with self.save_lock:
-            self.save_audio(choice)
+            self.save_audio(
+                self.audio_choice if choice is None else choice,
+                self.audio_volume if volume is None else volume,
+            )
             with self.lock:
-                self.audio_choice = choice
-                self.audio_generation += 1
-                self.audio_state = "off" if choice == NONE else "starting"
+                if choice is not None:
+                    self.audio_choice = choice
+                    self.audio_generation += 1
+                    self.audio_state = "off" if choice == NONE else "starting"
+                if volume is not None:
+                    self.audio_volume = volume
         self.events.put(None)
 
     def status(self):
@@ -111,6 +119,7 @@ class Player:
                     "active": self.audio_active,
                     "state": self.audio_state,
                     "error": self.audio_error,
+                    "volume": self.audio_volume,
                 },
             }
 
@@ -165,6 +174,9 @@ class Player:
                     decoder.connect("pad-added", self._on_pad_added, pipe, branches, gate)
         if device:
             pipe.get_by_name("out").set_property("device", device)
+            with self.lock:
+                volume = self.audio_volume
+            self._apply_volume(pipe, volume)
         pipe.get_bus().set_sync_handler(self._watch(role, pipe), None)
         if pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
             # The bus handler has usually recorded why already.
@@ -226,6 +238,10 @@ class Player:
             self.audio_state = "error" if device and pipe is None else state
         return pipe
 
+    @staticmethod
+    def _apply_volume(pipe, volume):
+        pipe.get_by_name(VOLUME).set_property("volume", volume / 100)
+
     def _stop(self, pipe):
         if pipe is not None:
             self.gates.pop(pipe, None)
@@ -245,7 +261,7 @@ class Player:
             os._exit(1)
 
     def _run(self):
-        display = src = built = audio = audio_built = pending = audio_pending = None
+        display = src = built = audio = audio_built = pending = audio_pending = applied_volume = None
         display_retry = src_retry = src_started = audio_retry = 0.0
         src_up_at = paused_at = None
         src_seeked = None
@@ -307,7 +323,7 @@ class Player:
                 want_audio = (self.audio_choice, self.audio_generation)
             if want_audio != audio_built or (audio is None and audio_retry and now >= audio_retry):
                 self._stop(audio)
-                audio = audio_pending = None
+                audio = audio_pending = applied_volume = None
                 with self.lock:
                     self.audio_active = None
                     if want_audio != audio_built:
@@ -320,6 +336,12 @@ class Player:
                     audio_attempt += 1
                     audio_pending = audio_attempt
                     threading.Thread(target=self._resolve_later, args=(want_audio[0], audio_attempt), daemon=True).start()
+
+            with self.lock:
+                volume = self.audio_volume
+            if audio is not None and volume != applied_volume:
+                self._apply_volume(audio, volume)
+                applied_volume = volume
 
             if recheck.due(now, want_audio[0] == AUTO and audio_pending is None and not audio_retry):
                 audio_attempt += 1
@@ -353,6 +375,7 @@ class Player:
                     if current != audio_built:
                         continue
                     audio = self._start_audio(audio_built[0], kind)
+                    applied_volume = None
                     with self.lock:
                         failed = self.audio_state == "error"
                     audio_retry = now + self.retry_seconds if failed else 0.0
@@ -368,6 +391,7 @@ class Player:
                         self._note(f"audio: auto now picks {kind}, rebuilding")
                         self._stop(audio)
                         audio = self._start_audio(audio_built[0], kind)
+                        applied_volume = None
                         with self.lock:
                             failed = self.audio_state == "error"
                         audio_retry = now + self.retry_seconds if failed else 0.0

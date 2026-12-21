@@ -25,6 +25,8 @@ SINK = f"intervideosink channel={CHANNEL}"
 # The sink names the engine's teardown looks up, so it can stop them before the rest of a pipeline.
 VIDEO_SINK = "vsink"
 AUDIO_SINK = "asink"
+# The element name the engine looks up to set the volume.
+VOLUME = "vol"
 # Fixed, so the output pipeline never renegotiates when the source's audio changes.
 AUDIO_CAPS = "audio/x-raw,format=S16LE,rate=48000,channels=2,layout=interleaved"
 
@@ -118,10 +120,11 @@ def branch_for(caps_name, linked):
 
 
 # The ALSA device is set as a property by the engine, never written into this string.
+# The volume element starts at full level; the engine sets the wanted one before the pipeline plays.
 # provide-clock=false keeps every pipeline on the system clock, so alsasink absorbs the
 # sound card's drift instead of the audio clock pulling the pipeline away from the video.
 def audio_output_description():
     return (
         f"interaudiosrc channel={CHANNEL} ! {AUDIO_CAPS} ! audioconvert ! audioresample "
-        f"! alsasink name=out provide-clock=false"
+        f"! volume name={VOLUME} ! alsasink name=out provide-clock=false"
     )

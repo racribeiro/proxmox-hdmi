@@ -89,11 +89,11 @@ A wrong device gid used to be masked, since root in the container bypasses file 
 
 ## Audio
 
-Sound goes out through ALSA (`alsasink`) to one device, chosen on the page ("Audio output") or with `GET/PUT /api/audio`; the choice is kept in `./data/audio.json` and overrides `PLAYER_AUDIO_DEVICE`.
+Sound goes out through ALSA (`alsasink`) to one device, chosen on the page ("Audio output") or with `GET/PUT /api/audio`; the choice is kept in `./data/audio.json` and overrides `PLAYER_AUDIO_DEVICE`. The volume (0 to 100, default 100) is set with the slider next to the device selector or with `PUT /api/audio` and `{"volume": 40}` (a device and a volume can be sent together); `GET` reports it as `volume`. It applies at once, without interrupting the sound, and is kept in the same file, so it survives a device switch and a restart.
 
 - `auto` (the default) is the first HDMI/DP playback device, ones whose jack reports a connected display first. `none` mutes. Any playback PCM listed by `aplay -l` can be chosen, as `hw:CARD=<id>,DEV=<n>` (or `plughw:` for rate and format conversion). While `auto` is selected the choice is made again every 10 s (one `aplay -l` and one `amixer` per card), and the audio output is rebuilt on the new device once two checks in a row agree on it, so plugging in a monitor is picked up within about 20 s. An explicit device is never re-checked.
 - The audio pipeline is separate from the video: a missing or busy device shows as an error in the page and is retried every 5 seconds, and never interrupts the picture.
-- Sound is converted to 48 kHz stereo 16-bit. AC3/DTS passthrough and volume control are not supported. `PLAYER_AV_OFFSET_MS` (default 0) shifts the video later when positive and the audio later when negative.
+- Sound is converted to 48 kHz stereo 16-bit. AC3/DTS passthrough is not supported. `PLAYER_AV_OFFSET_MS` (default 0) shifts the video later when positive and the audio later when negative.
 - `make start` adds `compose.audio.yaml` (`/dev/snd` and the group `AUDIO_GID`, default 29) when the host has `/dev/snd`; `PLAYER_AUDIO=0` in `player.env` leaves it out. `make check-audio` lists the devices and HDMI jack state seen in the container; an empty list means `/dev/snd` did not reach it.
 
 Proxmox side: the HDMI audio PCMs are on the same GPU (or on the motherboard codec) as the display. Find the card on the host with `aplay -l` and `ls -l /dev/snd/by-path/`, then pass its control node and the playback PCMs into the container, with the group the container's audio group has:

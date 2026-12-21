@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from audio_devices import AUTO, clean_device, list_devices, resolve
+from audio_volume import DEFAULT_VOLUME, clean_volume
 from linger import linger_close
 from pipelines import audio_output_description, display_description, source_description
 from postproc import gpu_postproc
@@ -206,8 +207,8 @@ def load_source():
         return {"kind": "off"}
 
 
-def save_audio(choice):
-    write_private_json(AUDIO_FILE, {"device": choice})
+def save_audio(choice, volume):
+    write_private_json(AUDIO_FILE, {"device": choice, "volume": volume})
 
 
 # A saved choice overrides PLAYER_AUDIO_DEVICE; a file that is missing or unusable falls back to it.
@@ -216,6 +217,13 @@ def load_audio():
         return clean_device(json.loads(AUDIO_FILE.read_text())["device"])
     except (OSError, ValueError, KeyError, TypeError):
         return AUDIO_DEFAULT
+
+
+def load_volume():
+    try:
+        return clean_volume(json.loads(AUDIO_FILE.read_text())["volume"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return DEFAULT_VOLUME
 
 
 def resolve_audio(choice):
@@ -364,11 +372,14 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._json_body(4 * 1024)
                 if not isinstance(body, dict):
                     raise ValueError("body must be a JSON object")
-                choice = clean_device(body.get("device"))
+                if "device" not in body and "volume" not in body:
+                    raise ValueError("body needs a device or a volume")
+                choice = clean_device(body["device"]) if "device" in body else None
+                volume = clean_volume(body["volume"]) if "volume" in body else None
             except ValueError as exc:
                 return self._error(HTTPStatus.BAD_REQUEST, str(exc))
             try:
-                player.set_audio(choice)
+                player.set_audio(choice, volume)
             except OSError:
                 return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "audio choice could not be saved")
         devices, error = list_devices()
@@ -464,5 +475,6 @@ if __name__ == "__main__":
         audio_output_description(),
         resolve_audio,
         lambda source: source["kind"] == "youtube",
+        load_volume(),
     )
     httpd.serve_forever()

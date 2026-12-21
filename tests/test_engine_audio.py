@@ -1,9 +1,39 @@
 import threading
 import unittest
 
-from test_engine import PlayerHarness, wait_for
+from test_engine import FakeBusMessage, PlayerHarness, wait_for
 
 AUTO_DEVICE = "hw:CARD=PCH,DEV=3"
+
+
+class VolumeTest(PlayerHarness):
+    def test_the_saved_volume_is_set_on_the_audio_pipeline_before_it_plays(self):
+        player = self.player(audio=AUTO_DEVICE, volume=30)
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 3))
+        self.assertEqual(self.pipes[2].volume_at_start, 0.3)
+        self.assertEqual(player.status()["audio"]["volume"], 30)
+
+    def test_a_volume_change_applies_to_the_running_pipeline_and_is_saved(self):
+        player, _, audio = self.audio_player()
+        player.set_audio(volume=40)
+        self.assertTrue(wait_for(lambda: audio.elements["vol"].props.get("volume") == 0.4))
+        self.assertEqual((len(self.pipes), self.saved_volumes, self.saved_audio), (3, [40], [AUTO_DEVICE]))
+        self.assertEqual(player.status()["audio"]["volume"], 40)
+
+    def test_the_volume_survives_a_device_switch(self):
+        player, _, _ = self.audio_player()
+        player.set_audio(volume=55)
+        player.set_audio("hw:CARD=NVidia,DEV=3")
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 4))
+        self.assertEqual(self.pipes[3].volume_at_start, 0.55)
+        self.assertEqual(self.saved_volumes[-1], 55)
+
+    def test_the_volume_survives_a_rebuild_after_an_audio_error(self):
+        player, _, audio = self.audio_player(retry=0.05)
+        player.set_audio(volume=20)
+        audio.bus.handler(None, FakeBusMessage("ERROR"), None)
+        self.assertTrue(wait_for(lambda: len(self.pipes) == 4))
+        self.assertEqual(self.pipes[3].volume_at_start, 0.2)
 
 
 class SlowResolveTest(PlayerHarness):

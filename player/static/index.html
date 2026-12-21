@@ -93,6 +93,9 @@
       <select id="audio-device"></select>
       <button type="button" id="audio-refresh">Refresh</button>
     </div>
+    <div class="row">
+      <label>Volume <input type="range" id="audio-volume" min="0" max="100" step="1"> <span id="audio-volume-value"></span></label>
+    </div>
     <p class="muted" id="audio-status"></p>
   </section>
 
@@ -280,8 +283,14 @@ function showAudio(audio) {
     add(audio.selected, `${audio.selected} (not found)`);
   }
   select.value = audio.selected;
+  showVolume(audio.volume);
   audioEnumError = audio.enumeration_error || null;
   $("audio-status").textContent = audioText(audio) + (audioEnumError ? ` · ${audioEnumError}` : "");
+}
+
+function showVolume(volume) {
+  $("audio-volume").value = volume;
+  $("audio-volume-value").textContent = `${volume}%`;
 }
 
 async function loadAudio() {
@@ -412,6 +421,13 @@ $("audio-refresh").onclick = loadAudio;
 $("audio-device").onchange = async () => {
   try {
     await api("/api/audio", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ device: $("audio-device").value }) });
+  } catch (e) { if (e.message !== "unauthorized") alert(e.message); }
+  loadAudio();
+};
+$("audio-volume").oninput = () => showVolume($("audio-volume").value);
+$("audio-volume").onchange = async () => {
+  try {
+    await api("/api/audio", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ volume: Number($("audio-volume").value) }) });
   } catch (e) { if (e.message !== "unauthorized") alert(e.message); }
   loadAudio();
 };
