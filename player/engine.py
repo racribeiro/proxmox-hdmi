@@ -10,7 +10,8 @@ import gi
 gi.require_version("Gst", "1.0")
 from gi.repository import GLib, Gst  # noqa: E402
 
-from audio_devices import NONE  # noqa: E402
+from audio_devices import AUTO, NONE  # noqa: E402
+from audio_recheck import Recheck  # noqa: E402
 from backoff import STABLE_PLAY_SECONDS, retry_delay  # noqa: E402
 from buffering import STALL_SECONDS, Buffer, Buffering  # noqa: E402
 from looping import eos_action, error_action  # noqa: E402
@@ -251,6 +252,7 @@ class Player:
         src_slow = False
         buffering = Buffering()
         marker = Marker()
+        recheck = Recheck()
         failures = attempt = audio_attempt = 0
         while True:
             with self.lock:
@@ -319,7 +321,14 @@ class Player:
                     audio_pending = audio_attempt
                     threading.Thread(target=self._resolve_later, args=(want_audio[0], audio_attempt), daemon=True).start()
 
+            if recheck.due(now, want_audio[0] == AUTO and audio_pending is None and not audio_retry):
+                audio_attempt += 1
+                recheck.pending = audio_attempt
+                threading.Thread(target=self._resolve_later, args=(AUTO, audio_attempt, "recheck"), daemon=True).start()
+
             waits = [display_retry - now] if display is None else []
+            if recheck.wait(now) is not None:
+                waits.append(recheck.wait(now))
             if src is None and pending is None:
                 waits.append(src_retry - now)
             if audio is None and audio_retry:
@@ -347,6 +356,21 @@ class Player:
                     with self.lock:
                         failed = self.audio_state == "error"
                     audio_retry = now + self.retry_seconds if failed else 0.0
+                continue
+            if role == "recheck":
+                if pipe == recheck.pending:
+                    recheck.settle(now)
+                    with self.lock:
+                        current = (self.audio_choice, self.audio_generation)
+                        active = self.audio_active
+                    # A failed listing returns None, which is never a real hotplug.
+                    if current == audio_built and not isinstance(kind, Exception) and kind is not None and recheck.confirm(kind, active):
+                        self._note(f"audio: auto now picks {kind}, rebuilding")
+                        self._stop(audio)
+                        audio = self._start_audio(audio_built[0], kind)
+                        with self.lock:
+                            failed = self.audio_state == "error"
+                        audio_retry = now + self.retry_seconds if failed else 0.0
                 continue
             if role == "describe":
                 if pipe == pending:
@@ -461,12 +485,12 @@ class Player:
         self.events.put(("describe", attempt, self._describe(source)))
 
     # resolve_audio may run aplay and amixer, so a failure of it must come back like a failed start.
-    def _resolve_later(self, choice, attempt):
+    def _resolve_later(self, choice, attempt, role="resolve"):
         try:
             device = self.resolve_audio(choice)
         except Exception as exc:
             device = exc
-        self.events.put(("resolve", attempt, device))
+        self.events.put((role, attempt, device))
 
     def _start_source(self, want, described):
         if isinstance(described, Exception):
